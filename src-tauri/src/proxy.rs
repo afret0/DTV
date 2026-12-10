@@ -780,6 +780,11 @@ fn ensure_pump(store: StreamUrlStore) {
                     // 普通断线重连必须继续走 framer 直通 + 关键帧对齐路径，否则
                     // 无法按 FLV 解析的上游（如测试用的填充数据）会被整段丢弃。
                     let mut continuation = !new_source && renewal;
+                    let silence_timeout = if store.platform.lock().unwrap().as_deref() == Some("huya") {
+                        HUYA_UPSTREAM_SILENCE_TIMEOUT
+                    } else {
+                        UPSTREAM_SILENCE_TIMEOUT
+                    };
                     // 重连（非首段）时，首段直通路径必须等到视频关键帧才开始转发，
                     // 否则从 GOP 中间接进去会花屏；斗鱼续流走 tag 级去重路径，不在此列。
                     let mut waiting_keyframe = !new_source;
@@ -985,7 +990,7 @@ fn ensure_pump(store: StreamUrlStore) {
                         let mut starved = false; // true = 速率看门狗判的饿死（不是 8s 零字节）
                         loop {
                             let chunk = match tokio::time::timeout(
-                                UPSTREAM_SILENCE_TIMEOUT,
+                                silence_timeout,
                                 stream.next_chunk(),
                             )
                             .await
@@ -1634,7 +1639,7 @@ fn ensure_pump(store: StreamUrlStore) {
                                 "proxy",
                                 "[proxy] pump #{} upstream silent for {}s, {} clients, lived {:?} -> dropping the connection and renewing",
                                 pump_id,
-                                UPSTREAM_SILENCE_TIMEOUT.as_secs(),
+                                silence_timeout.as_secs(),
                                 CLIENT_COUNT.load(Ordering::Relaxed),
                                 connected_at.elapsed()
                             );
@@ -1981,6 +1986,12 @@ fn ensure_pump(store: StreamUrlStore) {
 /// 上游静默看门狗：连接还开着但这么久没有任何字节 -> 判定为 CDN 卡死，主动断开重连。
 /// 8s 已远超正常 chunk 间隔（毫秒级），又比播放器缓冲（~5s）+转圈容忍快得多。
 pub const UPSTREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 虎牙专属静默阈值（2026-12-11 用户拍板 3s）：CDN 边缘随机静默死亡时，
+/// 8s 判定 > 播放器典型缓冲（~5-7s），确认断流时缓冲已烧干，用户必看到
+/// 「冻结转圈」；3s 判定 + ~1s 换线重载在缓冲烧干前完成，观感变成瞬时切换。
+/// 健康虎牙流的 chunk 间隔是毫秒级，3s 零字节已是异常。斗鱼维持 8s 不动。
+pub const HUYA_UPSTREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// EOF 恢复时等新中继拿出第一个关键帧的上限。超过说明新连接也落在冻结的
 /// 边缘上，改走「bump generation + 客户端重连」的干净换台路径。
@@ -3277,6 +3288,68 @@ mod tests {
         let flv_heads = acc.windows(3).filter(|w| *w == b"FLV").count();
         assert_eq!(flv_heads, 1, "exactly one FLV header: seamless splice, no reinit");
         assert_eq!(seq_kinds, 2, "both config sequence headers forwarded in-band");
+    }
+
+    /// 2026-12-11 真机：虎牙 tx 边缘在看至 72s 时静默死亡，8s 静默判定 >
+    /// 播放器缓冲（6.9s），确认断流时缓冲已烧干 → 用户先看到冻结转圈。
+    /// 虎牙专属 3s 判定必须在缓冲烧干前触发换台（gen bump）；斗鱼仍 8s。
+    /// 无修复（8s）时本测试超时失败。
+    #[actix_web::test]
+    async fn huya_silence_watchdog_fires_before_player_buffer_runs_dry() {
+        std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let _ = sock.write_all(head).await;
+                        let mut wire: Vec<u8> = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+                        wire.extend(std::iter::repeat(0xABu8).take(60 * 1024));
+                        let framed = format!("{:x}\r\n", wire.len());
+                        let _ = sock.write_all(framed.as_bytes()).await;
+                        let _ = sock.write_all(&wire).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                        // 连接保持打开但零字节：模拟 CDN 边缘静默死亡。
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        });
+        let store = StreamUrlStore::default();
+        *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", cdn_port);
+        *store.platform.lock().unwrap() = Some("huya".to_string());
+        let proxy_port = 39957u16;
+        spawn_test_server(store.clone(), proxy_port).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut body = client
+            .get(format!("http://127.0.0.1:{}/live.flv", proxy_port))
+            .send().await.unwrap()
+            .bytes_stream();
+        use futures_util::StreamExt;
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next()).await
+            .expect("first chunk within 5s").expect("stream open").expect("chunk ok");
+        assert!(first.len() > 0);
+        let silence_start = std::time::Instant::now();
+        let gen_before = store.generation.load(Ordering::SeqCst);
+        let deadline = silence_start + Duration::from_millis(6500);
+        let mut bumped_at = None;
+        while std::time::Instant::now() < deadline {
+            if store.generation.load(Ordering::SeqCst) != gen_before {
+                bumped_at = Some(silence_start.elapsed());
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), body.next()).await;
+        }
+        let elapsed = bumped_at.expect("huya silence must bump gen within 6.5s (old 8s watchdog fails here)");
+        assert!(elapsed >= Duration::from_millis(2500), "must not fire before ~3s of silence: {:?}", elapsed);
+        assert!(elapsed < Duration::from_millis(6500), "must fire well before the old 8s threshold: {:?}", elapsed);
     }
 
     /// A renderer joining mid-stream must be handed a decoder-ready primer:

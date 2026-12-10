@@ -160,7 +160,11 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
   `StreamUrlStore.huya_fallback_line`，**不写用户偏好**（localStorage 线路偏好不动）；
   `set_stream_url_cmd`（切房/切画质/手动换线）清空它回到偏好线路。换线成功发
   Tauri 事件 `huya-line-fallback` `{room, line}`，前端只同步徽标。
-- **静默断流即重载+换线（3.1.86 起）**：虎牙上游 8s 零字节（`UPSTREAM_SILENCE_TIMEOUT`）
+- **静默断流即重载+换线（3.1.86 起）**：虎牙上游零字节达阈值（3.1.96 起虎牙专属
+  `HUYA_UPSTREAM_SILENCE_TIMEOUT = 3s`，用户拍板；其余平台仍 `UPSTREAM_SILENCE_TIMEOUT = 8s`。
+  原因：8s 判定 > 播放器典型缓冲 5-7s，确认断流时缓冲已烧干必冻结转圈；3s 判定 + ~1s
+  换线重载在缓冲烧干前完成，观感 = 瞬时切换。回归测试
+  `huya_silence_watchdog_fires_before_player_buffer_runs_dry`，8s 旧值时失败）
   时，pump 在 silent 分支里**先** `refresh_store_url(rotate=true)` 换线重签、发
   `huya-upstream-lost` `{room, line}`（line=生效线路，换线失败也发、留在原线），
   **再** `commit_new_source` bump gen——顺序不能反，refresh 的 stale 守卫按当前
