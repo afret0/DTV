@@ -80,6 +80,31 @@ $BT/apksigner sign --ks ~/.android/debug.keystore \
   --out ~/Downloads/DTV-<版本号>-universal.apk /tmp/aligned.apk
 ```
 
+### 替换本机 /Applications/DTV.app（每次出包自动，2026-12-10 用户确认）
+
+用户原话：「每次打包自动帮我更换应用程序里面的 app 为最新的版本」。dmg 构建完成后
+**自动把 `/Applications/DTV.app` 换成本轮新包**，不再等用户手动装。
+
+- **dmg 打包会清掉 `bundle/macos/DTV.app`**（日志 `Cleaning ... DTV.app`，实测打包后该目录为空），
+  所以替换源只能从 dmg 里取，不能拷 `bundle/macos`。
+- 替换前必须完全退出 App：本机 App **忽略 SIGTERM**，在运行就 `kill -9 <pid>`
+  （`pgrep -x DTV` 拿 pid；没运行就跳过这步）。
+- 步骤（已验证，3.1.92 实测替换成功）：
+
+```bash
+DMG=src-tauri/target/release/bundle/dmg/DTV_<版本号>_aarch64.dmg
+hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/dtv-dmg-mount
+pid=$(pgrep -x DTV); [ -n "$pid" ] && kill -9 "$pid"
+rm -rf /Applications/DTV.app
+cp -R /tmp/dtv-dmg-mount/DTV.app /Applications/DTV.app
+xattr -dr com.apple.quarantine /Applications/DTV.app 2>/dev/null
+hdiutil detach /tmp/dtv-dmg-mount
+defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionString
+```
+
+- 核验：最后一行打印的版本号**必须等于本轮版本号**，否则替换失败，停下报告。
+- 只动 `/Applications`，与 apk 构建无 cargo 锁冲突；放在 dmg 之后即可。
+
 ## 版本号
 
 用户可感知的改动要**同步 bump 三处**：`package.json`、`web/package.json`、`src-tauri/tauri.conf.json`。
@@ -94,7 +119,7 @@ $BT/apksigner sign --ks ~/.android/debug.keystore \
 任务完成后**自动 commit + 自动 push，不再逐次询问**，并构建最新 dmg 与 apk。
 
 - 前提不变：改动本身要先经用户同意（未经同意不动代码）；只提交本轮范围内的改动。
-- 顺序沿用全局流程：验证 → 构建 dmg → 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
+- 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
   纯文档 / instructions 改动也出包；这类改动不算用户可感知，不 bump 版本号。
 - commit message 沿用 `<版本号>: <中文描述>` + Copilot trailer；push 到 origin 当前分支。
 - 构建或验证失败：不 commit 不 push，先报告失败原因。push 遇远程更新 / hooks 拦截：停下报告，不 force、不 amend。

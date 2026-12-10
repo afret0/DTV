@@ -2,7 +2,7 @@
 
 import React, { useMemo } from "react";
 
-import { MainPlayer } from "@/components/player/MainPlayer";
+import { MainPlayer } from "@/components/player/main_player";
 import { Platform } from "@/platforms/common/types";
 
 function toPlatformEnum(p: string): Platform {

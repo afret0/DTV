@@ -1564,6 +1564,26 @@ export function MainPlayer({
     let stallRecoveries = 0;
     let lastRecoveryAt = 0;
     let lastHeartbeat = Date.now();
+    // 视频-only 冻结：音频在走 → currentTime 推进 → 上面的冻结看门狗判「健康」，
+    // 但解码帧停住，用户看到「声音变了画面不变」，只能手点刷新。用累计解码帧数
+    // （totalVideoFrames / webkitDecodedFrameCount）单独盯视频轨：时间在走而帧数
+    // 连续不涨即判定冻结并自动重载。纯音频房间帧数恒 0，须先见过帧才武装；
+    // 窗口隐藏时系统可能停解码，跳过避免误判重载循环。
+    let lastDecodedFrames = -1;
+    let lastFrameCur = -1;
+    let videoFrozenSamples = 0;
+    let sawVideoFrames = false;
+    const VIDEO_FREEZE_SAMPLES = 2;
+    const readDecodedFrames = (el: HTMLVideoElement): number | null => {
+      try {
+        if (typeof el.getVideoPlaybackQuality === "function") {
+          const q = el.getVideoPlaybackQuality();
+          if (q && typeof q.totalVideoFrames === "number") return q.totalVideoFrames;
+        }
+      } catch {}
+      const wk = (el as any).webkitDecodedFrameCount;
+      return typeof wk === "number" ? wk : null;
+    };
     // 恢复预算绝不能「用完就彻底放弃」：直播是长时间挂着的场景，看门狗一旦触到
     // 上限就再也不重载，用户会永久停在冻结帧上（一直转圈，只能杀进程重开）。
     // 播放恢复健康后归还预算；预算耗尽也仍按冷却继续重试。
@@ -1709,6 +1729,37 @@ export function MainPlayer({
       }
       lastTime = cur;
 
+      const decodedFrames = readDecodedFrames(video);
+      const frameTimeAdvanced = lastFrameCur >= 0 && cur - lastFrameCur >= 0.15;
+      if (
+        decodedFrames !== null &&
+        playerIsLiveRef.current !== false &&
+        !document.hidden &&
+        video.readyState >= 2
+      ) {
+        if (decodedFrames > 0) sawVideoFrames = true;
+        let frameAheadMs = 0;
+        try {
+          const b = video.buffered;
+          if (b.length) frameAheadMs = Math.max(0, (b.end(b.length - 1) - cur) * 1000);
+        } catch {}
+        if (
+          sawVideoFrames &&
+          lastDecodedFrames >= 0 &&
+          decodedFrames === lastDecodedFrames &&
+          frameTimeAdvanced &&
+          frameAheadMs > 500
+        ) {
+          videoFrozenSamples++;
+        } else {
+          videoFrozenSamples = 0;
+        }
+        lastDecodedFrames = decodedFrames;
+      } else {
+        videoFrozenSamples = 0;
+      }
+      lastFrameCur = cur;
+
       const canRecover =
         stallRecoveries < MAX_BURST || Date.now() - lastRecoveryAt >= RETRY_COOLDOWN_MS;
       const needSamples = platform === Platform.HUYA && video.readyState < 2 ? 2 : 3;
@@ -1746,6 +1797,20 @@ export function MainPlayer({
         })();
         invoke("frontend_log", {
           msg: `[player] STALL detected [${platform}/${roomId}] time=${cur.toFixed(1)} buffered=[${buf}] holeAhead=${holeAhead} readyState=${video.readyState} networkState=${video.networkState} needSamples=${needSamples} recovery=${stallRecoveries} (burst=${MAX_BURST}) -> reloading`
+        }).catch(() => {});
+        void reloadStreamRef.current?.("refresh");
+        return;
+      }
+
+      if (videoFrozenSamples >= VIDEO_FREEZE_SAMPLES && canRecover) {
+        stallRecoveries++;
+        lastRecoveryAt = Date.now();
+        videoFrozenSamples = 0;
+        lastDecodedFrames = -1;
+        lastFrameCur = -1;
+        sawVideoFrames = false;
+        invoke("frontend_log", {
+          msg: `[player] VIDEO-ONLY freeze [${platform}/${roomId}] time=${cur.toFixed(1)} decodedFrames stuck while audio advancing readyState=${video.readyState} samples=${VIDEO_FREEZE_SAMPLES} recovery=${stallRecoveries} (burst=${MAX_BURST}) -> reloading`
         }).catch(() => {});
         void reloadStreamRef.current?.("refresh");
         return;

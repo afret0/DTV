@@ -566,13 +566,16 @@ struct OriginProbe {
     dims: Option<(u32, u32)>,
 }
 
-async fn probe_origin_candidate(http_client: &HttpClient, url: String) -> OriginProbe {
-    const ORIGIN_PROBE_BYTES: usize = 96 * 1024;
-    const ORIGIN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+async fn probe_origin_candidate(
+    http_client: &HttpClient,
+    url: String,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> OriginProbe {
     let probe = async {
         let mut resp = http_client.get_with_cookies(&url).await?;
         let mut buf: Vec<u8> = Vec::new();
-        while buf.len() < ORIGIN_PROBE_BYTES {
+        while buf.len() < max_bytes {
             match resp.chunk().await {
                 Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
                 Ok(None) => break,
@@ -581,7 +584,7 @@ async fn probe_origin_candidate(http_client: &HttpClient, url: String) -> Origin
         }
         Ok(buf)
     };
-    match tokio::time::timeout(ORIGIN_PROBE_TIMEOUT, probe).await {
+    match tokio::time::timeout(timeout, probe).await {
         Ok(Ok(buf)) => {
             let magic_ok = buf.len() >= 3 && &buf[0..3] == b"FLV";
             let dims = crate::platforms::douyin::flv_probe::flv_h264_dimensions(&buf);
@@ -610,17 +613,54 @@ async fn probe_origin_candidate(http_client: &HttpClient, url: String) -> Origin
 /// H264 SPS 的真实宽高，横屏优先；横屏只给低清模板时沿用旧先例回退合成高清。
 async fn pick_live_origin_flv(http_client: &HttpClient, candidates: Vec<String>) -> Option<String> {
     const ORIGIN_PROBE_COUNT: usize = 4;
+    const ORIGIN_PROBE_BYTES: usize = 96 * 1024;
+    const ORIGIN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    const ORIGIN_RETRY_BYTES: usize = 384 * 1024;
+    const ORIGIN_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
     if candidates.is_empty() {
         return None;
     }
-    let probes: Vec<OriginProbe> = futures_util::future::join_all(
+    let mut probes: Vec<OriginProbe> = futures_util::future::join_all(
         candidates
             .iter()
             .take(ORIGIN_PROBE_COUNT)
             .cloned()
-            .map(|url| probe_origin_candidate(http_client, url)),
+            .map(|url| probe_origin_candidate(http_client, url, ORIGIN_PROBE_BYTES, ORIGIN_PROBE_TIMEOUT)),
     )
     .await;
+    // 横屏游戏源常被 CDN 饿死：3s/96KB 只拿到 FLV 头+音频、视频 SPS 还没到，
+    // dims=None 被降成 tier3，竖屏合成源（tier1）趁机胜出（用户报「经常拿到竖屏」）。
+    // 还没有任何实测横屏时，对没解析到 SPS 的候选加长重试一次，确认横屏后才按
+    // 既有档位规则排序；已实测到横屏就不必重试（胜负已定）。
+    let has_verified_landscape = probes.iter().any(|p| p.dims.map_or(false, |(w, h)| w > h));
+    if !has_verified_landscape {
+        let retry_urls: Vec<(usize, String)> = probes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.dims.is_none())
+            .map(|(i, p)| (i, p.url.clone()))
+            .collect();
+        if !retry_urls.is_empty() {
+            let retries: Vec<(usize, OriginProbe)> = futures_util::future::join_all(
+                retry_urls.into_iter().map(|(i, url)| async move {
+                    let p = probe_origin_candidate(http_client, url, ORIGIN_RETRY_BYTES, ORIGIN_RETRY_TIMEOUT).await;
+                    (i, p)
+                }),
+            )
+            .await;
+            for (i, p) in retries {
+                println!(
+                    "[Douyin Stream Detail] origin probe retry, template: {}, magic: {}, dims: {:?}",
+                    douyin_template_of(&p.url),
+                    p.magic_ok,
+                    p.dims
+                );
+                if p.dims.is_some() || p.magic_ok {
+                    probes[i] = p;
+                }
+            }
+        }
+    }
     for probe in &probes {
         println!(
             "[Douyin Stream Detail] origin probe, template: {}, magic: {}, dims: {:?}",
@@ -963,6 +1003,74 @@ mod douyin_page_extract_tests {
         assert!(
             picked.contains("/game/"),
             "measured landscape must win over starved portrait, got {}",
+            picked
+        );
+    }
+
+    /// 横屏游戏源被 CDN 饿死（首轮 3s 只到 FLV 头、SPS 还没来 → dims=None），
+    /// 竖屏合成源秒回 SPS（tier1）。不重试时竖屏 tier1 胜过横屏 tier3（用户报
+    /// 「经常拿到竖屏」）；加长重试后横屏拿到 SPS（tier0）必须胜出。
+    #[tokio::test]
+    async fn starved_landscape_is_retried_before_demoting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seq_tag = |sps_hex: &str| -> Vec<u8> {
+            let sps: Vec<u8> = (0..sps_hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&sps_hex[i..i + 2], 16).unwrap())
+                .collect();
+            let mut rec = vec![0x17, 0, 0, 0, 0, 1, sps[1], sps[2], sps[3], 0xfd, 0xe1];
+            rec.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&sps);
+            rec.push(0);
+            let mut tag = vec![9u8];
+            tag.extend_from_slice(&[(rec.len() >> 16) as u8, (rec.len() >> 8) as u8, rec.len() as u8]);
+            tag.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+            tag.extend_from_slice(&rec);
+            tag.extend_from_slice(&((11 + rec.len()) as u32).to_be_bytes());
+            tag
+        };
+        let header = vec![b'F', b'L', b'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0];
+        let landscape_tag = seq_tag("2764002aac131aa0780227e59b808080a0000003002000000f01e2c4d4");
+        let portrait_tag = seq_tag("67640028acd9404403c797c044000003000400000300c83c60c658");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let header = header.clone();
+                let landscape_tag = landscape_tag.clone();
+                let portrait_tag = portrait_tag.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 { return; }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    if req.contains("/portrait/") {
+                        let _ = sock.write_all(&header).await;
+                        let _ = sock.write_all(&portrait_tag).await;
+                        let _ = sock.shutdown().await;
+                    } else {
+                        let _ = sock.write_all(&header).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        let _ = sock.write_all(&landscape_tag).await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        });
+        let client = HttpClient::new_direct_connection().expect("client");
+        let candidates = vec![
+            format!("http://127.0.0.1:{}/portrait/stream-9_uhd.flv", port),
+            format!("http://127.0.0.1:{}/game/stream-9_uhd.flv", port),
+        ];
+        let picked = pick_live_origin_flv(&client, candidates)
+            .await
+            .expect("must pick a source");
+        assert!(
+            picked.contains("/game/"),
+            "starved landscape must be retried and win over fast portrait, got {}",
             picked
         );
     }
