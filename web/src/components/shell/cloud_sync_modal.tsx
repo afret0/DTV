@@ -88,10 +88,12 @@ export function CloudSyncPanel({ appVersion }: { appVersion?: string }) {
           msg: `[cloud] done, 手动${kind === "push" ? "上传云端" : kind === "pull" ? "从云端覆盖本机" : "连通性测试"}完成, result: ${result}`
         }).catch(() => {});
         setState(loadCloudSyncState());
+        setSettings(loadCloudSyncSettings());
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         setError(msg);
         setState(loadCloudSyncState());
+        setSettings(loadCloudSyncSettings());
       } finally {
         setBusy("");
       }
@@ -108,14 +110,20 @@ export function CloudSyncPanel({ appVersion }: { appVersion?: string }) {
                   <button
                     type="button"
                     className={`${styles.syncTab} ${styles.syncBtnGlass} ${settings.provider === "oss" ? styles.syncTabActive : ""}`}
-                    onClick={() => patch({ provider: settings.provider === "oss" ? "" : "oss" })}
+                    onClick={() => {
+                      saveCloudSyncSettings({ ...settings, provider: settings.provider === "oss" ? "" : "oss" });
+                      setSettings(loadCloudSyncSettings());
+                    }}
                   >
                     阿里云 OSS
                   </button>
                   <button
                     type="button"
                     className={`${styles.syncTab} ${styles.syncBtnGlass} ${settings.provider === "webdav" ? styles.syncTabActive : ""}`}
-                    onClick={() => patch({ provider: settings.provider === "webdav" ? "" : "webdav" })}
+                    onClick={() => {
+                      saveCloudSyncSettings({ ...settings, provider: settings.provider === "webdav" ? "" : "webdav" });
+                      setSettings(loadCloudSyncSettings());
+                    }}
                   >
                     WebDAV
                   </button>

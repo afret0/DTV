@@ -245,6 +245,11 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
   观看卡片点回退 var(--success)，两处原值不同，定义了必炸一处。
 - 成功语义绿（`--success`、CastDialog、LAN 导出成功提示、cookie-configured）**不是强调色**，别顺手改。
   播放器进度条 `--player-accent` 是白灰 #e5e7eb，也不是强调色。
+- **交互容器禁止 mask 圆角 hack**（3.1.94 删掉 overlayCard 的
+  `-webkit-mask-image: -webkit-radial-gradient(white, black)`）：该 hack 视觉上是 no-op
+  （圆角裁剪 border-radius + overflow:hidden 已够），却是 WebKit 强制合成层触发器。
+  用户报「数据同步弹窗里按钮 hover 不变小手」且仅真机 WKWebView 现形、Chromium 全正常，
+  合成层破坏 cursor rect 是头号嫌疑（因果待真机确认）；给可点击容器加 mask / 额外合成层前先想想光标。
 - 暗色专属效果：卡片 hover 落栗描边+氛围光、直播点 `dtv-live-pulse` 2.4s 脉冲
   （reduced-motion 关闭）、文件夹 blur(18px) 玻璃、`--page-mesh` 页面氛围渐变。
   滚动容器 `data-scrolling=1` 时禁 hover 阴影过渡（性能）。
@@ -300,6 +305,11 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
   （指向同一对象，签名不变）。TS `normalizeWebdavDir/normalizeOssDir`（cloud_sync.ts，load+save+输入框
   blur 回显）与 Rust `oss_sync_key/webdav_file_url` 双层同语义；OSS 签名 resource 必须用 `oss_sync_key`
   归一化后的 key，与 URL 不一致会 403。
+- **WebDAV 父目录不自动创建**（3.1.94 起）：PUT 返回 404/409/500 时先逐级 `MKCOL` 补建父目录
+  再重试一次（`webdav_ensure_parents`）；MKCOL 405=已存在属正常，401/403 直接报错。
+  上传/下载错误文案带服务端 body 前 200 字符（裸状态码查不出根因）。真机教训（2026-12-11）：
+  旧版把配置 PUT 到目录 URL，服务器落成**文件** `/dtv` 占住目录名，3.1.93 按目录拼
+  `/dtv/config-sync.json` 必 500；已用 MOVE 把误传文件移进新建目录修复，存量数据不丢。
 - **条目级增量合并**：local / remote / prevItems 按 id 求并集，胜者按 ledger 时间戳。
 - **remote 里没有 ≠ 删除**；只有显式 `deletions` 才打 tombstone。
 - `followListOrder` 由 `rebuildFollowOrder` 重建，不要手工拼。

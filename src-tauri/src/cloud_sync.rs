@@ -197,20 +197,74 @@ fn webdav_file_url(cfg: &WebDavSettings) -> Result<String, String> {
 
 async fn webdav_put(cfg: &WebDavSettings, body: String) -> Result<String, String> {
     let url = webdav_file_url(cfg)?;
+    let resp = webdav_put_request(cfg, &url, body.clone()).await?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 404 | 409 | 500) {
+        let detail = resp.text().await.unwrap_or_default();
+        log::info!(
+            "skip, WebDAV PUT 被拒, 尝试 MKCOL 补建父目录后重试一次, status: {}, url: {url}, body: {}",
+            status.as_u16(),
+            detail.chars().take(200).collect::<String>()
+        );
+        webdav_ensure_parents(cfg, &url).await?;
+        let retry = webdav_put_request(cfg, &url, body).await?;
+        let retry_status = retry.status();
+        if !retry_status.is_success() {
+            let text = retry.text().await.unwrap_or_default();
+            return Err(format!(
+                "WebDAV 上传返回 {}: {}",
+                retry_status.as_u16(),
+                text.chars().take(200).collect::<String>()
+            ));
+        }
+        return Ok(format!("WebDAV 上传成功 ({})", retry_status.as_u16()));
+    }
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "WebDAV 上传返回 {}: {}",
+            status.as_u16(),
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+    // 部分服务器对 PUT 新建返回 201，覆盖返回 204/200，都算成功
+    Ok(format!("WebDAV 上传成功 ({})", status.as_u16()))
+}
+
+async fn webdav_put_request(cfg: &WebDavSettings, url: &str, body: String) -> Result<reqwest::Response, String> {
     let mut req = client()
-        .put(&url)
+        .put(url)
         .header("Content-Type", "application/json")
         .body(body);
     if !cfg.username.trim().is_empty() {
         req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
     }
-    let resp = req.send().await.map_err(|e| format!("WebDAV 上传失败: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("WebDAV 上传返回 {}", status.as_u16()));
+    req.send().await.map_err(|e| format!("WebDAV 上传失败: {e}"))
+}
+
+/// 父目录缺失的 WebDAV（Cloudreve/AList 这类）PUT 会 409/500：逐级 MKCOL 补建。
+/// 已存在返回 405 属正常；401/403 直接报错，其余状态继续往下建（最后由重试 PUT 判定）。
+async fn webdav_ensure_parents(cfg: &WebDavSettings, file_url: &str) -> Result<(), String> {
+    let url = Url::parse(file_url).map_err(|_| format!("WebDAV 地址无法解析: {file_url}"))?;
+    let segments: Vec<&str> = url.path().trim_start_matches('/').split('/').collect();
+    let mut dir = url.clone();
+    let mut accum = String::new();
+    for seg in &segments[..segments.len() - 1] {
+        accum.push_str(seg);
+        accum.push('/');
+        dir.set_path(&format!("/{accum}"));
+        let mut req = client().request(reqwest::Method::from_bytes(b"MKCOL").unwrap(), dir.as_str());
+        if !cfg.username.trim().is_empty() {
+            req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
+        }
+        let resp = req.send().await.map_err(|e| format!("WebDAV 建目录失败: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(format!("WebDAV 建目录返回 {status}: {}", dir.path()));
+        }
+        log::info!("done, WebDAV MKCOL 父目录, status: {status}, dir: {}", dir.path());
     }
-    // 部分服务器对 PUT 新建返回 201，覆盖返回 204/200，都算成功
-    Ok(format!("WebDAV 上传成功 ({})", status.as_u16()))
+    Ok(())
 }
 
 async fn webdav_get(cfg: &WebDavSettings) -> Result<Option<String>, String> {
@@ -225,7 +279,12 @@ async fn webdav_get(cfg: &WebDavSettings) -> Result<Option<String>, String> {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(format!("WebDAV 下载返回 {}", status.as_u16()));
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "WebDAV 下载返回 {}: {}",
+            status.as_u16(),
+            text.chars().take(200).collect::<String>()
+        ));
     }
     let text = resp.text().await.map_err(|e| format!("WebDAV 响应读取失败: {e}"))?;
     Ok(Some(text))
