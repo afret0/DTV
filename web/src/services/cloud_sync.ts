@@ -18,6 +18,9 @@ import {
   type LanSyncPayload
 } from "./lanSync";
 
+export const CLOUD_SYNC_FILE_NAME = "config-sync.json";
+export const CLOUD_SYNC_DIR = "dtv/";
+
 export const CLOUD_SYNC_SETTINGS_KEY = "dtv_cloud_sync_settings_v1";
 export const CLOUD_SYNC_STATE_KEY = "dtv_cloud_sync_state_v1";
 export const CLOUD_SYNC_LEDGER_KEY = "dtv_cloud_sync_ledger_v1";
@@ -70,12 +73,45 @@ export const DEFAULT_CLOUD_SYNC_SETTINGS: CloudSyncSettings = {
     bucket: "",
     accessKeyId: "",
     accessKeySecret: "",
-    objectKey: "dtv/config-sync.json"
+    objectKey: CLOUD_SYNC_DIR
   },
   webdav: { url: "", username: "", password: "" },
   autoSync: false,
   intervalHours: HEARTBEAT_MIN_HOURS
 };
+
+export function normalizeOssDir(raw: string): string {
+  let dir = raw.trim().replace(/^\/+/, "");
+  if (dir.endsWith(CLOUD_SYNC_FILE_NAME)) dir = dir.slice(0, -CLOUD_SYNC_FILE_NAME.length);
+  if (!dir.replace(/\//g, "")) return CLOUD_SYNC_DIR;
+  return `${dir.replace(/\/+$/, "")}/`;
+}
+
+export function normalizeWebdavDir(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return trimmed;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return trimmed;
+  let path = url.pathname;
+  if (path.endsWith(`/${CLOUD_SYNC_FILE_NAME}`)) path = path.slice(0, -(CLOUD_SYNC_FILE_NAME.length + 1));
+  if (!path.replace(/\//g, "")) path = `/${CLOUD_SYNC_DIR}`;
+  if (!path.endsWith("/")) path += "/";
+  url.pathname = path;
+  return url.toString();
+}
+
+function normalizeCloudSyncSettings(settings: CloudSyncSettings): CloudSyncSettings {
+  return {
+    ...settings,
+    oss: { ...settings.oss, objectKey: normalizeOssDir(settings.oss.objectKey) },
+    webdav: { ...settings.webdav, url: normalizeWebdavDir(settings.webdav.url) }
+  };
+}
 
 function readJson<T>(key: string): T | null {
   if (typeof window === "undefined" || !window.localStorage) return null;
@@ -99,18 +135,18 @@ export function loadCloudSyncSettings(): CloudSyncSettings {
         : DEFAULT_CLOUD_SYNC_SETTINGS.intervalHours;
   // 显示值与实际行为保持一致：老配置里可能存着 1 小时，但心跳最小周期是 HEARTBEAT_MIN_HOURS。
   intervalHours = Math.max(HEARTBEAT_MIN_HOURS, intervalHours);
-  return {
+  return normalizeCloudSyncSettings({
     ...DEFAULT_CLOUD_SYNC_SETTINGS,
     ...stored,
     intervalHours,
     oss: { ...DEFAULT_CLOUD_SYNC_SETTINGS.oss, ...(stored.oss ?? {}) },
     webdav: { ...DEFAULT_CLOUD_SYNC_SETTINGS.webdav, ...(stored.webdav ?? {}) }
-  };
+  });
 }
 
 export function saveCloudSyncSettings(settings: CloudSyncSettings) {
   if (typeof window === "undefined" || !window.localStorage) return;
-  window.localStorage.setItem(CLOUD_SYNC_SETTINGS_KEY, JSON.stringify(settings));
+  window.localStorage.setItem(CLOUD_SYNC_SETTINGS_KEY, JSON.stringify(normalizeCloudSyncSettings(settings)));
 }
 
 export function loadCloudSyncState(): CloudSyncState {

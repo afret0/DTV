@@ -15,7 +15,7 @@ import {
   saveCloudSyncSettings,
   type CloudSyncSettings,
   type CloudSyncState
-} from "@/services/cloudSync";
+} from "@/services/cloud_sync";
 
 function formatTime(ts: number | null): string {
   if (!ts) return "从未";
@@ -151,8 +151,14 @@ export function CloudSyncPanel({ appVersion }: { appVersion?: string }) {
                     />
                   </div>
                   <div className={styles.syncField}>
-                    <span className={styles.syncLabel}>对象路径</span>
-                    <input className={styles.syncInput} value={settings.oss.objectKey} placeholder="dtv/config-sync.json" onChange={(e) => patchOss({ objectKey: e.target.value })} />
+                    <span className={styles.syncLabel}>对象目录</span>
+                    <input
+                      className={styles.syncInput}
+                      value={settings.oss.objectKey}
+                      placeholder="dtv/"
+                      onChange={(e) => patchOss({ objectKey: e.target.value })}
+                      onBlur={() => setSettings(loadCloudSyncSettings())}
+                    />
                   </div>
                 </>
               )}
@@ -160,12 +166,13 @@ export function CloudSyncPanel({ appVersion }: { appVersion?: string }) {
               {settings.provider === "webdav" && (
                 <>
                   <div className={styles.syncField}>
-                    <span className={styles.syncLabel}>WebDAV 地址（含文件名）</span>
+                    <span className={styles.syncLabel}>WebDAV 目录</span>
                     <input
                       className={styles.syncInput}
                       value={settings.webdav.url}
-                      placeholder="https://dav.example.com/dtv/config-sync.json"
+                      placeholder="https://dav.example.com/dtv/"
                       onChange={(e) => patchWebdav({ url: e.target.value })}
+                      onBlur={() => setSettings(loadCloudSyncSettings())}
                     />
                   </div>
                   <div className={styles.syncField}>
@@ -260,7 +267,7 @@ export function CloudSyncPanel({ appVersion }: { appVersion?: string }) {
                 </button>
               </div>
       <div className={styles.syncHint}>
-        同步内容：关注列表、分组、自定义分类、弹幕偏好与屏蔽词、各直播间音量。密钥只保存在本机。
+        同步内容：关注列表、分组、自定义分类、弹幕偏好与屏蔽词、各直播间音量。密钥只保存在本机。只配置目录（根目录自动补 dtv/），同步文件固定为 config-sync.json。
       </div>
       </div>
     </>

@@ -294,6 +294,12 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
 
 ## 云同步语义（改这块前先读）
 
+- **配置只存目录，禁止根目录**（3.1.93 起，用户拍板）：WebDAV url 与 OSS objectKey 都是**目录**，
+  同步文件名固定 `config-sync.json`（Rust `SYNC_FILE_NAME`），请求时内部拼接，**不允许用户配置文件名**。
+  根/空（含 `///`）自动补 `dtv/`；存量旧文件地址在 load/save 归一化时剥掉尾部 `config-sync.json`
+  （指向同一对象，签名不变）。TS `normalizeWebdavDir/normalizeOssDir`（cloud_sync.ts，load+save+输入框
+  blur 回显）与 Rust `oss_sync_key/webdav_file_url` 双层同语义；OSS 签名 resource 必须用 `oss_sync_key`
+  归一化后的 key，与 URL 不一致会 403。
 - **条目级增量合并**：local / remote / prevItems 按 id 求并集，胜者按 ledger 时间戳。
 - **remote 里没有 ≠ 删除**；只有显式 `deletions` 才打 tombstone。
 - `followListOrder` 由 `rebuildFollowOrder` 重建，不要手工拼。

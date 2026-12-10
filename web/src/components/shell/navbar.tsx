@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import styles from "./navbar.module.css";
 import { LanSyncModal } from "./lan_sync_modal";
-import { autoCloudSyncTick, startCloudSyncChangeWatcher } from "@/services/cloudSync";
+import { autoCloudSyncTick, startCloudSyncChangeWatcher } from "@/services/cloud_sync";
 import { searchAnchors, type SearchAnchorResult, type SearchPlatform } from "@/services/search";
 import { usePlayerUi } from "@/state/playerUi/PlayerUiProvider";
 import { useFollow, type Platform as FollowPlatform } from "@/state/follow/FollowProvider";

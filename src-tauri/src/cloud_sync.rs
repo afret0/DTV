@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use url::Url;
 
+const SYNC_FILE_NAME: &str = "config-sync.json";
+const SYNC_DIR: &str = "dtv/";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OssSettings {
@@ -42,12 +45,21 @@ fn client() -> reqwest::Client {
         .expect("cloud sync client")
 }
 
+fn oss_sync_key(cfg: &OssSettings) -> String {
+    let dir = cfg.object_key.trim().trim_start_matches('/');
+    let dir = dir.strip_suffix(SYNC_FILE_NAME).unwrap_or(dir);
+    if dir.chars().all(|c| c == '/') {
+        return format!("{SYNC_DIR}{SYNC_FILE_NAME}");
+    }
+    format!("{}/{SYNC_FILE_NAME}", dir.trim_end_matches('/'))
+}
+
 fn oss_object_url(cfg: &OssSettings) -> Result<String, String> {
     let endpoint = cfg.endpoint.trim();
     let bucket = cfg.bucket.trim();
-    let key = cfg.object_key.trim().trim_start_matches('/');
-    if endpoint.is_empty() || bucket.is_empty() || key.is_empty() {
-        return Err("OSS 配置不完整：endpoint / bucket / objectKey 都要填".into());
+    let key = oss_sync_key(cfg);
+    if endpoint.is_empty() || bucket.is_empty() {
+        return Err("OSS 配置不完整：endpoint / bucket 都要填".into());
     }
     let endpoint = if endpoint.contains("://") {
         endpoint.to_string()
@@ -88,7 +100,7 @@ fn oss_signature(secret: &str, verb: &str, date: &str, content_type: &str, resou
 
 /// OSS V1 签名：Authorization: OSS <id>:<base64(hmac-sha1(secret, stringToSign))>
 fn oss_authorization(cfg: &OssSettings, verb: &str, date: &str, content_type: &str) -> String {
-    let key = cfg.object_key.trim().trim_start_matches('/');
+    let key = oss_sync_key(cfg);
     let resource = format!("/{}/{}", cfg.bucket.trim(), key);
     let sig = oss_signature(&cfg.access_key_secret, verb, date, content_type, &resource);
     format!("OSS {}:{}", cfg.access_key_id.trim(), sig)
@@ -157,19 +169,34 @@ fn oss_err_msg(text: &str) -> String {
     text.chars().take(200).collect()
 }
 
-fn webdav_validate(cfg: &WebDavSettings) -> Result<String, String> {
-    let url = cfg.url.trim();
-    if url.is_empty() {
+fn webdav_file_url(cfg: &WebDavSettings) -> Result<String, String> {
+    let raw = cfg.url.trim();
+    if raw.is_empty() {
         return Err("WebDAV 地址不能为空".into());
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    if !raw.starts_with("http://") && !raw.starts_with("https://") {
         return Err("WebDAV 地址要以 http(s):// 开头".into());
     }
-    Ok(url.to_string())
+    let mut url = Url::parse(raw).map_err(|_| format!("WebDAV 地址无法解析: {raw}"))?;
+    let path = url.path().to_string();
+    let dir = path.strip_suffix(&format!("/{SYNC_FILE_NAME}")).unwrap_or(&path);
+    let dir = if dir.chars().all(|c| c == '/') {
+        format!("/{SYNC_DIR}")
+    } else if dir.ends_with('/') {
+        dir.to_string()
+    } else {
+        format!("{dir}/")
+    };
+    url.set_path(&format!("{dir}{SYNC_FILE_NAME}"));
+    let file_url = url.to_string();
+    if file_url != raw {
+        log::info!("done, WebDAV 目录归一化并拼固定同步文件, {raw} -> {file_url}");
+    }
+    Ok(file_url)
 }
 
 async fn webdav_put(cfg: &WebDavSettings, body: String) -> Result<String, String> {
-    let url = webdav_validate(cfg)?;
+    let url = webdav_file_url(cfg)?;
     let mut req = client()
         .put(&url)
         .header("Content-Type", "application/json")
@@ -187,7 +214,7 @@ async fn webdav_put(cfg: &WebDavSettings, body: String) -> Result<String, String
 }
 
 async fn webdav_get(cfg: &WebDavSettings) -> Result<Option<String>, String> {
-    let url = webdav_validate(cfg)?;
+    let url = webdav_file_url(cfg)?;
     let mut req = client().get(&url);
     if !cfg.username.trim().is_empty() {
         req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
@@ -237,7 +264,7 @@ pub async fn cloud_sync_test(settings: CloudSyncSettings) -> Result<String, Stri
             }
         }
         "webdav" => {
-            webdav_validate(&settings.webdav)?;
+            webdav_file_url(&settings.webdav)?;
             match webdav_get(&settings.webdav).await {
                 Ok(Some(t)) => Ok(format!("WebDAV 连接正常，远端已有配置 ({} 字节)", t.len())),
                 Ok(None) => Ok("WebDAV 连接正常，远端还没有配置文件（首次点「上传」即可创建）".into()),
@@ -285,14 +312,31 @@ mod tests {
             bucket: "b".into(),
             access_key_id: "i".into(),
             access_key_secret: "s".into(),
-            object_key: "/k.json".into(),
+            object_key: "/backup/".into(),
         };
         assert_eq!(
             oss_object_url(&cfg).unwrap(),
-            "https://b.oss-cn-hangzhou.aliyuncs.com/k.json"
+            "https://b.oss-cn-hangzhou.aliyuncs.com/backup/config-sync.json"
         );
         let bad = OssSettings { endpoint: "".into(), ..cfg.clone() };
         assert!(oss_object_url(&bad).is_err());
+    }
+
+    #[test]
+    fn oss_root_object_key_gets_dtv_dir() {
+        for key in ["", "/", "///", "config-sync.json", "/config-sync.json"] {
+            let cfg = OssSettings {
+                endpoint: "https://oss-cn-hangzhou.aliyuncs.com".into(),
+                bucket: "b".into(),
+                object_key: key.into(),
+                ..Default::default()
+            };
+            assert_eq!(oss_sync_key(&cfg), "dtv/config-sync.json", "key: {key}");
+        }
+        let legacy = OssSettings { object_key: "dtv/config-sync.json".into(), ..Default::default() };
+        assert_eq!(oss_sync_key(&legacy), "dtv/config-sync.json");
+        let custom = OssSettings { object_key: "backup".into(), ..Default::default() };
+        assert_eq!(oss_sync_key(&custom), "backup/config-sync.json");
     }
 
     #[test]
@@ -300,12 +344,12 @@ mod tests {
         let cfg = OssSettings {
             endpoint: "https://b.oss-cn-hangzhou.aliyuncs.com".into(),
             bucket: "b".into(),
-            object_key: "k.json".into(),
+            object_key: "dtv/".into(),
             ..Default::default()
         };
         assert_eq!(
             oss_object_url(&cfg).unwrap(),
-            "https://b.oss-cn-hangzhou.aliyuncs.com/k.json"
+            "https://b.oss-cn-hangzhou.aliyuncs.com/dtv/config-sync.json"
         );
     }
 
@@ -314,19 +358,34 @@ mod tests {
         let cfg = OssSettings {
             endpoint: "https://sync.example.com/dav/".into(),
             bucket: "b".into(),
-            object_key: "k.json".into(),
+            object_key: "dtv".into(),
             ..Default::default()
         };
         assert_eq!(
             oss_object_url(&cfg).unwrap(),
-            "https://sync.example.com/dav/k.json"
+            "https://sync.example.com/dav/dtv/config-sync.json"
         );
     }
 
     #[test]
-    fn webdav_url_validation() {
-        assert!(webdav_validate(&WebDavSettings { url: "https://d/x.json".into(), ..Default::default() }).is_ok());
-        assert!(webdav_validate(&WebDavSettings { url: "ftp://d/x.json".into(), ..Default::default() }).is_err());
-        assert!(webdav_validate(&WebDavSettings { url: "".into(), ..Default::default() }).is_err());
+    fn webdav_root_url_gets_dtv_dir() {
+        for raw in ["https://d/", "https://d", "https://d///"] {
+            let cfg = WebDavSettings { url: raw.into(), ..Default::default() };
+            assert_eq!(webdav_file_url(&cfg).unwrap(), "https://d/dtv/config-sync.json", "url: {raw}");
+        }
+    }
+
+    #[test]
+    fn webdav_dir_url_appends_fixed_file() {
+        let legacy = WebDavSettings { url: "https://d/dtv/config-sync.json".into(), ..Default::default() };
+        assert_eq!(webdav_file_url(&legacy).unwrap(), "https://d/dtv/config-sync.json");
+        let root_legacy = WebDavSettings { url: "https://d/config-sync.json".into(), ..Default::default() };
+        assert_eq!(webdav_file_url(&root_legacy).unwrap(), "https://d/dtv/config-sync.json");
+        let dir = WebDavSettings { url: "https://d/backup".into(), ..Default::default() };
+        assert_eq!(webdav_file_url(&dir).unwrap(), "https://d/backup/config-sync.json");
+        let dir_slash = WebDavSettings { url: "https://d/backup/".into(), ..Default::default() };
+        assert_eq!(webdav_file_url(&dir_slash).unwrap(), "https://d/backup/config-sync.json");
+        assert!(webdav_file_url(&WebDavSettings { url: "ftp://d/x/".into(), ..Default::default() }).is_err());
+        assert!(webdav_file_url(&WebDavSettings { url: "".into(), ..Default::default() }).is_err());
     }
 }
