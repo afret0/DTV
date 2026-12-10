@@ -197,6 +197,12 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
 - xgplayer replay 覆盖层只在 `ENDED` 显示；解码错误不触发 ended，看门狗的重播层
   轮询救不了它，只能靠 decode 自愈或冻结判定——所以 decode 监听失效的代价是整段
   15s+ 黑屏。
+- **视频-only 冻结看门狗（3.1.92 起）**：冻结看门狗只查 `currentTime` 推进，音频在走
+  它就判健康，视频解码冻结（「声音变了画面不变」，要手点刷新）查不到。stall watchdog
+  effect 内另盯累计解码帧数（`getVideoPlaybackQuality().totalVideoFrames`，回退
+  `webkitDecodedFrameCount`）：时间在走而帧数连续 2 样本（10s）不涨、缓冲 >0.5s、窗口
+  可见即自动重载，共享 `stallRecoveries` 预算。纯音频房间帧数恒 0，须先见过帧
+  （`sawVideoFrames`）才武装；`document.hidden` 跳过防误判重载循环。日志 `VIDEO-ONLY freeze`。
 
 ## 关注列表拖拽（3.1.87 起，改这块前先读）
 
@@ -260,6 +266,11 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
   96KB / 3s 每候选，`futures_util::join_all` 并行；tier = 实测横屏+高清(0) > 实测竖屏+高清(1)
   > 实测横屏+低清(2) > 其余/None(3)。横屏只给低清模板时回退合成高清（511309230149 先例）。
   全部验不活才回退第一候选。**别改回「顺序探活只查 FLV magic」**——饿死竖屏源会赢。
+- **横屏饿死重试（3.1.92 起）**：横屏游戏源常被 CDN 饿死，首轮 96KB/3s 只拿到 FLV 头、
+  视频 SPS 还没到 → dims=None 降 tier3，竖屏合成源 tier1 趁机胜出（用户报「经常拿到竖屏」）。
+  还没有任何实测横屏时，对 dims=None 的候选加长重试（384KB/8s，并行），拿到 SPS 才覆盖；
+  已实测到横屏就不重试（胜负已定）。回归测试 `starved_landscape_is_retried_before_demoting`
+  （无重试时选竖屏失败、有重试选横屏通过）。
 - SPS 解析按 H264 规范位序（high profile 扩展 / scaling list 跳过 / crop / 场编码），
   单测用真实 or4 SPS（1920x1080）与本地编码竖屏 SPS（1080x1920）钉死；
   注意 coded 尺寸含 padding，crop 必须减（or4 coded 1912x1068 → 显示 1920x1080 是容器口径，
