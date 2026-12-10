@@ -783,7 +783,11 @@ fn ensure_pump(store: StreamUrlStore) {
                     // 重连（非首段）时，首段直通路径必须等到视频关键帧才开始转发，
                     // 否则从 GOP 中间接进去会花屏；斗鱼续流走 tag 级去重路径，不在此列。
                     let mut waiting_keyframe = !new_source;
-                    let mut segment = flv_relay::Segment::new(continuation);
+                    let mut segment = if flv_relay::test_relay_active() {
+                        flv_relay::Segment::new_with_preage(continuation, Duration::from_secs(278))
+                    } else {
+                        flv_relay::Segment::new(continuation)
+                    };
                     let mut framer = FlvFramer::new();
                     let mut demuxer = flv_relay::FlvDemuxer::default();
                     let mut renew_failures: u32 = 0;
@@ -1574,10 +1578,14 @@ fn ensure_pump(store: StreamUrlStore) {
                                 if pending_cut.is_none() && !relay_incompatible {
                                     let released = pending_out.last().map(|e| e.2).unwrap_or(last_video_fwd);
                                     if relay_config_differs(&p, st) {
-                                        // 严格模式：K 必须晚于已发布上界（不重不漏），
-                                        // 且是中继已解析到的关键帧（在积压里）。
+                                        // 严格模式：K 优先取已发布上界之后的 IDR（不重不漏）；
+                                        // 中继滞后于旧流时（斗鱼新连接固定落后直播沿数秒）这个 K
+                                        // 永远等不到——旧流会先死在 TTL 上，EOF 再等 6s 仍无解，
+                                        // 只能硬重同步（用户看到十几秒停顿）。退而取中继已积压的
+                                        // 最新 IDR：marker..K 的小空洞（<= GOP）由播放器几秒缓冲
+                                        // 吸收，与 dedup splice 同一哲学，零打断。
                                         cut_strict = true;
-                                        pending_cut = st.first_keyframe_after(released);
+                                        pending_cut = st.first_keyframe_after(released).or_else(|| st.last_keyframe());
                                     } else {
                                         // 普通模式：K 取中继最近的关键帧，切换立即生效，
                                         // 按已转发标记去重即可（配置相同，中途接也安全）。
@@ -1795,6 +1803,9 @@ fn ensure_pump(store: StreamUrlStore) {
                                         if cut.is_none() {
                                             tokio::time::sleep(Duration::from_millis(100)).await;
                                         }
+                                    }
+                                    if cut.is_none() {
+                                        cut = st.last_keyframe();
                                     }
                                     strict = cut.is_some();
                                 }
@@ -3133,6 +3144,139 @@ mod tests {
         let size = 11 + body.len();
         v.extend_from_slice(&[((size >> 24) & 0xff) as u8, ((size >> 16) & 0xff) as u8, ((size >> 8) & 0xff) as u8, (size & 0xff) as u8]);
         v
+    }
+
+    /// 2026-12-11 真机停顿：斗鱼新连接固定滞后直播沿数秒，严格模式
+    /// 「已发布上界之后的 IDR」永远等不到（中继与旧流同速前进），旧流死在
+    /// TTL 上后只能硬重同步，前端等满 15s waiting 计时器才重载。修复后必须
+    /// 用中继已积压的最新 IDR 预锁严格切换点：无缝拼接、无换台式重初始化。
+    #[actix_web::test]
+    async fn strict_splice_locks_buffered_idr_when_relay_lags_released_marker() {
+        std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
+        async fn cdn_tagged(tags: Vec<Vec<u8>>, hold: Duration) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let tags = tags.clone();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = [0u8; 2048];
+                            let _ = sock.read(&mut buf).await;
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = sock.write_all(head).await;
+                            let mut wire: Vec<u8> = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+                            for t in &tags { wire.extend_from_slice(t); }
+                            let framed = format!("{:x}\r\n", wire.len());
+                            let _ = sock.write_all(framed.as_bytes()).await;
+                            let _ = sock.write_all(&wire).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            // 涓流保活（躲 8s 静默看门狗），到 hold 才 EOF。
+                            let end = tokio::time::Instant::now() + hold;
+                            let mut ts = 10_000u32;
+                            while tokio::time::Instant::now() < end {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                ts += 50;
+                                let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0, 0x41];
+                                body.extend(std::iter::repeat(0x7Cu8).take(1024));
+                                let mut tag = flv_tag(9, &body);
+                                tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+                                let framed = format!("{:x}\r\n", tag.len());
+                                let _ = sock.write_all(framed.as_bytes()).await;
+                                let _ = sock.write_all(&tag).await;
+                                let _ = sock.write_all(b"\r\n").await;
+                            }
+                            let _ = sock.write_all(b"0\r\n\r\n").await;
+                            let _ = sock.shutdown().await;
+                        });
+                    }
+                }
+            });
+            port
+        }
+        let base_cfg: &[u8] = &[0x17u8, 0x00, 0, 0, 0, 0x01, 0x64, 0x00, 0x28, 0xAA];
+        let alt_cfg: &[u8] = &[0x17u8, 0x00, 0, 0, 0, 0x01, 0x64, 0x00, 0x28, 0xBB];
+        let idr = |marker: u8, ts: u32| -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x17, 0x01, 0, 0, 0];
+            body.push(marker);
+            body.extend(std::iter::repeat(0x7Bu8).take(2048));
+            let mut tag = flv_tag(9, &body);
+            tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+            tag
+        };
+        let inter = |marker: u8, ts: u32| -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0];
+            body.push(marker);
+            body.extend(std::iter::repeat(0x7Cu8).take(1024));
+            let mut tag = flv_tag(9, &body);
+            tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+            tag
+        };
+        // 旧流：IDR@0 + 199 个 P，marker=10_000。中继：不同配置 + IDR@0
+        // + 99 个 P，marker=5_000（滞后），之后不再发新 IDR —— 严格 K 只能
+        // 取积压里的最新 IDR。
+        let old_tags = vec![flv_tag(9, base_cfg), idr(0x41, 0)];
+        let mut relay_tags = vec![flv_tag(9, alt_cfg), idr(0x42, 0)];
+        for i in 1..=99u32 { relay_tags.push(inter(0x42, i * 50)); }
+        let old_port = cdn_tagged(old_tags, Duration::from_secs(6)).await;
+        let relay_port = cdn_tagged(relay_tags, Duration::from_secs(30)).await;
+
+        let store = StreamUrlStore::default();
+        *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", old_port);
+        *store.platform.lock().unwrap() = Some("douyu".to_string());
+        *store.room_id.lock().unwrap() = Some("6512".to_string());
+        *store.quality.lock().unwrap() = Some("原画".to_string());
+        *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() =
+            Some(format!("http://127.0.0.1:{}/live.flv", relay_port));
+        let proxy_port = 39953u16;
+        spawn_test_server(store.clone(), proxy_port).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut body = client
+            .get(format!("http://127.0.0.1:{}/live.flv", proxy_port))
+            .send().await.unwrap()
+            .bytes_stream();
+        use futures_util::StreamExt;
+        let mut acc: Vec<u8> = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut ended = false;
+        let mut has_relay_idr = false;
+        let mut has_relay_p = false;
+        let mut seen_old_p = 0usize;
+        let mut seq_kinds = 0usize;
+        let mut scan = 13usize;
+        let mut switched = false;
+        while std::time::Instant::now() < deadline && !switched {
+            match tokio::time::timeout(Duration::from_millis(400), body.next()).await {
+                Ok(Some(Ok(chunk))) => acc.extend_from_slice(&chunk),
+                Ok(Some(Err(e))) => panic!("client stream error (hard resync / hole?): {}", e),
+                Ok(None) => { ended = true; break; }
+                Err(_) => {}
+            }
+            while scan + 11 <= acc.len() {
+                let ttype = acc[scan];
+                let size = ((acc[scan+1] as usize) << 16) | ((acc[scan+2] as usize) << 8) | acc[scan+3] as usize;
+                if scan + 11 + size + 4 > acc.len() { break; }
+                if ttype == 9 && size >= 10 {
+                    let b = &acc[scan+11..scan+11+size];
+                    if b[0] == 0x17 && b[1] == 0x00 { seq_kinds += 1; }
+                    if b[0] == 0x17 && b[1] == 0x01 && b[5] == 0x42 { has_relay_idr = true; }
+                    if b[0] == 0x27 && b[5] == 0x42 { has_relay_p = true; }
+                    if b[0] == 0x27 && b[5] == 0x41 { seen_old_p += 1; }
+                }
+                scan += 11 + size + 4;
+            }
+            if has_relay_idr && has_relay_p { switched = true; }
+        }
+        *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() = None;
+        assert!(!ended, "client response ended mid-test (hard resync instead of seamless splice)");
+        assert!(switched, "relay IDR+P never arrived in one continuous response");
+        assert!(seen_old_p >= 40, "old stream must have been released well past the relay backlog before the cut: got {}", seen_old_p);
+        assert!(seen_old_p < 110, "splice must pre-lock before old-stream EOF (released {} old P of ~120 by EOF)", seen_old_p);
+        let flv_heads = acc.windows(3).filter(|w| *w == b"FLV").count();
+        assert_eq!(flv_heads, 1, "exactly one FLV header: seamless splice, no reinit");
+        assert_eq!(seq_kinds, 2, "both config sequence headers forwarded in-band");
     }
 
     /// A renderer joining mid-stream must be handed a decoder-ready primer:

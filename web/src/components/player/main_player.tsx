@@ -1606,14 +1606,14 @@ export function MainPlayer({
     const isPlayerVideo = (t: EventTarget | null): t is HTMLVideoElement =>
       t instanceof HTMLVideoElement && !!t.closest(".xgplayer");
     const onEndedCapture = (ev: Event) => {
-      if (platform !== Platform.HUYA) return;
+      if (platform !== Platform.HUYA && platform !== Platform.DOUYU) return;
       if (!isPlayerVideo(ev.target)) return;
       if (playerIsLiveRef.current === false) return;
       if (Date.now() - lastReplayReloadAt <= 8000 || replayReloads >= 6) return;
       lastReplayReloadAt = Date.now();
       replayReloads++;
       invoke("frontend_log", {
-        msg: `[player] huya LIVE video ended [${platform}/${roomId}] -> immediate reload (${replayReloads}/6)`
+        msg: `[player] ${platform} LIVE video ended [${platform}/${roomId}] -> immediate reload (${replayReloads}/6)`
       }).catch(() => {});
       void reloadStreamRef.current?.("refresh");
     };

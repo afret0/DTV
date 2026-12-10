@@ -177,10 +177,30 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
   攒垫，≥4s 恢复 1.0；连续慢放 120s 封顶，缓冲达标一次后才重新武装。
   xgplayer 的 playbackRate 插件是关的（`playbackRate: false`），别打开。
 - **恢复提速**：`ended` 捕获监听即刻重载（与重播层轮询共享 8s 冷却 + 6 次预算，
-  `playerIsLive === false` 不触发）；虎牙 `readyState<2`（无数据）冻结判定 2 样本
+  `playerIsLive === false` 不触发；3.1.95 起 douyu 同享，见下节）；虎牙 `readyState<2`（无数据）冻结判定 2 样本
   （10s），其余仍 3 样本（15s）。
 - **事件同步线路不能触发重载**：`proxyLineSyncRef` 存同步时的画质快照，
   `currentLine` 变化的 debounce effect 里只有画质没变才吞掉重载。
+
+## 斗鱼续流拼接（3.1.95 起，改这块前先读）
+
+- **严格拼接（配置不同）的 K 不再死等「已发布上界之后的 IDR」**：斗鱼新连接固定
+  滞后直播沿数秒、与旧流同速 1x 前进，`first_keyframe_after(released)` 永远等不到；
+  旧流死在 TTL（300s）上后 EOF 再等 6s 仍无解 → 硬重同步。而 xgplayer flv 插件吞
+  `ended`，douyu 旧版没有 ended 捕获兜底，只能等满 15s waiting 计时器才重载
+  （2026-12-11 真机 16s 停顿）。现在调度与 EOF 兜底都
+  `.or_else(|| st.last_keyframe())`：用中继已积压的最新 IDR 立即预锁，marker..K 的
+  小空洞（≤GOP）由播放器几秒缓冲吸收，与 dedup splice 同一哲学，零打断。
+  **别改回只等 first_keyframe_after**。回归测试
+  `strict_splice_locks_buffered_idr_when_relay_lags_released_marker`（无修复时失败）。
+- **前端 ended 捕获兜底覆盖 douyu**（main_player.tsx 看门狗 effect，与 huya 共享
+  8s 冷却 + 6 次预算）：硬重同步/上游断开后即使插件吞 ended，捕获监听也能即刻重载。
+- **测试缝**（`flv_relay.rs`，生产恒 None/false）：`TEST_RELAY_URL` 把中继直连本地
+  mock CDN 跳过签名链路；`test_relay_active()` 时首段预龄 278s 让预取立即开启。
+  mock 要点：涓流保活躲 8s 静默看门狗、涓流 fps 间隔必须与中继一致（否则
+  `relay_compatible` 判变体不兼容禁拼接）、EOF 必须写 chunked 终止块 `0\r\n\r\n`
+  （否则 reqwest 报 unexpected EOF 走错误重连而非自然 EOF）、旧流总字节 <5MB
+  不触发速率看门狗。
 
 ## 播放器自愈监听（3.1.85 起，改这块前先读）
 

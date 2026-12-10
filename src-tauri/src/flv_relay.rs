@@ -649,6 +649,33 @@ pub const RELAY_CAP_BYTES: usize = 48 * 1024 * 1024;
 /// 中继未被接手时的最长存活时间，兜底防止任务泄漏 / 内存无上界。
 pub const RELAY_CAP_SECS: u64 = 120;
 
+/// 测试缝：单测里把中继直连到本地 mock CDN（跳过斗鱼签名网络链路）。
+/// 生产构建恒为 None，不影响取流路径。
+#[cfg(test)]
+pub(crate) static TEST_RELAY_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn test_relay_active() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RELAY_URL.lock().unwrap().is_some()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn test_relay_url_override() -> Option<String> {
+    #[cfg(test)]
+    {
+        TEST_RELAY_URL.lock().unwrap().clone()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
 /// 建立新连接并启动后台中继。返回即可用（通道里会陆续积压字节）。
 pub async fn open_staged_relay(
     ctx: &StreamRenewContext,
@@ -657,7 +684,19 @@ pub async fn open_staged_relay(
 ) -> Result<StagedSegment, String> {
     // 连接年龄从这里算起（含重新签名 + 建连），pump 切换时用它推算下一次预取时刻。
     let started = Instant::now();
-    let (body, url) = acquire_douyu_stream_variant(ctx, client, want_variant).await?;
+    let (body, url) = match test_relay_url_override() {
+        Some(u) => {
+            let response = crate::proxy::build_upstream_request(client, &u)
+                .send()
+                .await
+                .map_err(|e| format!("连接上游失败: {}", e))?;
+            if !response.status().is_success() {
+                return Err(format!("上游返回 {}", response.status()));
+            }
+            (Box::pin(response.bytes_stream()) as UpstreamBody, u)
+        }
+        None => acquire_douyu_stream_variant(ctx, client, want_variant).await?,
+    };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let consumed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let consumed_task = consumed.clone();
