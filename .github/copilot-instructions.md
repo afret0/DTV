@@ -80,29 +80,35 @@ $BT/apksigner sign --ks ~/.android/debug.keystore \
   --out ~/Downloads/DTV-<版本号>-universal.apk /tmp/aligned.apk
 ```
 
-### 替换本机 /Applications/DTV.app（每次出包自动，2026-12-10 用户确认）
+### 替换本机 /Applications/DTV.app 并自动重启（每次出包自动，2026-12-10/12-11 用户确认）
 
-用户原话：「每次打包自动帮我更换应用程序里面的 app 为最新的版本」。dmg 构建完成后
-**自动把 `/Applications/DTV.app` 换成本轮新包**，不再等用户手动装。
+用户原话：「每次打包自动帮我更换应用程序里面的 app 为最新的版本」「你直接把我运行的
+app 替换掉, 每次我还要重新安装麻烦死了」。dmg 构建完成后**自动把 `/Applications/DTV.app`
+换成本轮新包并重新拉起**，不再等用户手动装/手动开。
 
 - **dmg 打包会清掉 `bundle/macos/DTV.app`**（日志 `Cleaning ... DTV.app`，实测打包后该目录为空），
   所以替换源只能从 dmg 里取，不能拷 `bundle/macos`。
 - 替换前必须完全退出 App：本机 App **忽略 SIGTERM**，在运行就 `kill -9 <pid>`
-  （`pgrep -x DTV` 拿 pid；没运行就跳过这步）。
-- 步骤（已验证，3.1.92 实测替换成功）：
+  （**进程名是小写 `dtv`**，`pgrep -x dtv` 拿 pid；大写 `DTV` 匹配不到，会漏杀旧实例导致
+  替换后 `open` 只是聚焦旧进程、版本没变——这正是用户「每次还要重装」的根因。没运行就跳过；
+  pid 为空时不要执行 kill，单独一条命令判空）。
+- 步骤（已验证，3.1.92 实测替换成功；2026-12-11 起重启步骤）：
 
 ```bash
 DMG=src-tauri/target/release/bundle/dmg/DTV_<版本号>_aarch64.dmg
 hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/dtv-dmg-mount
-pid=$(pgrep -x DTV); [ -n "$pid" ] && kill -9 "$pid"
+pid=$(pgrep -x dtv); [ -n "$pid" ] && kill -9 "$pid"
 rm -rf /Applications/DTV.app
 cp -R /tmp/dtv-dmg-mount/DTV.app /Applications/DTV.app
 xattr -dr com.apple.quarantine /Applications/DTV.app 2>/dev/null
 hdiutil detach /tmp/dtv-dmg-mount
 defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionString
+open /Applications/DTV.app
 ```
 
-- 核验：最后一行打印的版本号**必须等于本轮版本号**，否则替换失败，停下报告。
+- 核验：版本号打印**必须等于本轮版本号**，否则替换失败，停下报告；`open` 后
+  `pgrep -x dtv` 应能拿到新 pid（App 已被自动拉起，用户无需手动开）；再 `ps aux | grep DTV.app/Contents/MacOS`
+  确认启动时间在替换之后。
 - 只动 `/Applications`，与 apk 构建无 cargo 锁冲突；放在 dmg 之后即可。
 
 ## 版本号
@@ -119,7 +125,7 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
 任务完成后**自动 commit + 自动 push，不再逐次询问**，并构建最新 dmg 与 apk。
 
 - 前提不变：改动本身要先经用户同意（未经同意不动代码）；只提交本轮范围内的改动。
-- 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
+- 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app 并自动重启**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
   纯文档 / instructions 改动也出包；这类改动不算用户可感知，不 bump 版本号。
 - commit message 沿用 `<版本号>: <中文描述>` + Copilot trailer；push 到 origin 当前分支。
 - 构建或验证失败：不 commit 不 push，先报告失败原因。push 遇远程更新 / hooks 拦截：停下报告，不 force、不 amend。
@@ -152,15 +158,27 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
 
 ## 虎牙断流自愈（3.1.84 起，改这块前先读）
 
-三层机制，全在既有看门狗体系内，别另起炉灶：
+四层机制，全在既有看门狗/续流体系内，别另起炉灶：
 
+- **无缝续流是第一层（3.1.97 起）**：虎牙 ~180s 签名会话墙（2026-12-11 真机
+  HUYA/11336726：tx→al→hs 三条线都在 lived 172-184s 静默停发、TCP 不断开，
+  换线毫无意义）。复用斗鱼续流机器：`stream_renew_context`（原 douyu_renew_context）
+  给虎牙也发上下文（room_id + quality(可空) + 生效线 `huya_fallback_line.or(line)` +
+  `huya_follow_http`，启动时必有），`Segment::with_ttl(HUYA_STREAM_TTL=180s)` 在
+  ~160s 预取、`acquire_huya_stream` 在**当前线重签不换线**（`fetch_huya_flv_url`
+  非 rotating 版）+ `note_huya_sign_now()` 刷签名戳（否则 160s 续流后 age 逼近
+  240s 会误触发换线判定）。同配置走去重拼接、异配置走严格 K+积压 IDR 预锁
+  （3.1.95 机制），无 gen bump、无前端重载、无第二次 FLV 头。回归测试
+  `huya_stages_seamless_renewal_before_signature_wall`（renew_ctx=None 旧路径时失败）。
+  静默看门狗/huya-upstream-lost/换线只在续流被禁用（饿死 streak≥3）或连续失败
+  ≥5 次升级后才走 —— 随机早死（如 58s/72s）仍靠它们兜底。
 - **代理自动换线**（`proxy.rs` + `huya/stream_url.rs`）：重签仍被拒（fresh 判定 =
   `huya_sign_age_ms() < 240s`）或短命会话（`session_bytes>0 && lived<60s`）→
   `fetch_huya_flv_url_rotating` 按候选序 tx→al→hs 循环换线。生效线路存
   `StreamUrlStore.huya_fallback_line`，**不写用户偏好**（localStorage 线路偏好不动）；
   `set_stream_url_cmd`（切房/切画质/手动换线）清空它回到偏好线路。换线成功发
   Tauri 事件 `huya-line-fallback` `{room, line}`，前端只同步徽标。
-- **静默断流即重载+换线（3.1.86 起）**：虎牙上游零字节达阈值（3.1.96 起虎牙专属
+- **静默断流即重载+换线（3.1.86 起；3.1.97 起仅续流禁用/升级后）**：虎牙上游零字节达阈值（3.1.96 起虎牙专属
   `HUYA_UPSTREAM_SILENCE_TIMEOUT = 3s`，用户拍板；其余平台仍 `UPSTREAM_SILENCE_TIMEOUT = 8s`。
   原因：8s 判定 > 播放器典型缓冲 5-7s，确认断流时缓冲已烧干必冻结转圈；3s 判定 + ~1s
   换线重载在缓冲烧干前完成，观感 = 瞬时切换。回归测试
@@ -175,7 +193,8 @@ defaults read /Applications/DTV.app/Contents/Info.plist CFBundleShortVersionStri
   ended，只能靠 15s waiting 计时器（2026-11-23 实测用户手点刷新才 5s 恢复）。
 - **签名年龄有两套戳，别混用**：`LAST_SIGN_MS`（全局）被 `commit_new_source` 重置，
   量不出 URL 真实年龄；`HUYA_LAST_SIGN_MS` 只在虎牙真签名时写（refresh 成功 +
-  `set_stream_url_cmd` platform=huya），换线触发判定只认它。
+  `set_stream_url_cmd` platform=huya + 3.1.97 起无缝续流 `acquire_huya_stream`），
+  换线触发判定只认它。
 - **前端浅缓冲垫底**（MainPlayer 看门狗 effect 内）：`timeupdate` 捕获监听（document
   capture，免逐元素 attach、重载后立即生效），虎牙缓冲 <4s 时 `playbackRate=0.95`
   攒垫，≥4s 恢复 1.0；连续慢放 120s 封顶，缓冲达标一次后才重新武装。

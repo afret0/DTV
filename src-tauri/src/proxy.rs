@@ -647,17 +647,50 @@ const MAX_PUMP_RESPAWNS: usize = 40;
 
 /// 斗鱼直链固定 300s 到期。登记续流上下文后 pump 会在到期前预取下一条并做
 /// tag 级无缝接续；其他平台返回 None，保持原有一次性直通 + 断线重签路径。
-fn douyu_renew_context(store: &StreamUrlStore) -> Option<flv_relay::StreamRenewContext> {
-    if store.platform.lock().unwrap().as_deref() != Some("douyu") {
-        return None;
-    }
+fn stream_renew_context(store: &StreamUrlStore) -> Option<flv_relay::StreamRenewContext> {
+    let platform = store.platform.lock().unwrap().clone()?;
     let room_id = store.room_id.lock().unwrap().clone()?;
-    let quality = store.quality.lock().unwrap().clone()?;
-    let line = store.line.lock().unwrap().clone();
-    if room_id.is_empty() || quality.is_empty() {
+    if room_id.is_empty() {
         return None;
     }
-    Some(flv_relay::StreamRenewContext { room_id, quality, line })
+    match platform.as_str() {
+        "douyu" => {
+            let quality = store.quality.lock().unwrap().clone()?;
+            if quality.is_empty() {
+                return None;
+            }
+            let line = store.line.lock().unwrap().clone();
+            Some(flv_relay::StreamRenewContext {
+                room_id, quality, line,
+                platform: "douyu".to_string(),
+                follow_http: None,
+            })
+        }
+        "huya" => {
+            let quality = store.quality.lock().unwrap().clone().unwrap_or_default();
+            let line = store
+                .huya_fallback_line
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| store.line.lock().unwrap().clone());
+            let follow_http = store.huya_follow_http.lock().unwrap().clone()?;
+            Some(flv_relay::StreamRenewContext {
+                room_id, quality, line,
+                platform: "huya".to_string(),
+                follow_http: Some(follow_http),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn stream_ttl_for(store: &StreamUrlStore) -> Duration {
+    if store.platform.lock().unwrap().as_deref() == Some("huya") {
+        flv_relay::HUYA_STREAM_TTL
+    } else {
+        flv_relay::STREAM_TTL
+    }
 }
 
 fn ensure_pump(store: StreamUrlStore) {
@@ -764,9 +797,10 @@ fn ensure_pump(store: StreamUrlStore) {
                         p.primer.lock().unwrap().clear_pending();
                     }
 
-                    // 斗鱼直链固定 300s 后 EOF。只有登记了续流上下文才做无缝接续
-                    // （虎牙/B站/抖音保持原有一次性直通 + 断线重签路径）。
-                    let renew_ctx = douyu_renew_context(&store);
+                    // 斗鱼直链固定 300s 后 EOF、虎牙 ~180s 签名会话到期停发。
+                    // 登记了续流上下文（斗鱼/虎牙）才做无缝接续；B站/抖音保持
+                    // 原有一次性直通 + 断线重签路径。
+                    let renew_ctx = stream_renew_context(&store);
                     let mut renewal = renew_ctx.is_some();
                     if renewal && p.starvation_streak.load(Ordering::SeqCst) >= 3 {
                         crate::tl!(
@@ -792,7 +826,7 @@ fn ensure_pump(store: StreamUrlStore) {
                         flv_relay::Segment::new_with_preage(continuation, Duration::from_secs(278))
                     } else {
                         flv_relay::Segment::new(continuation)
-                    };
+                    }.with_ttl(stream_ttl_for(&store));
                     let mut framer = FlvFramer::new();
                     let mut demuxer = flv_relay::FlvDemuxer::default();
                     let mut renew_failures: u32 = 0;
@@ -934,7 +968,7 @@ fn ensure_pump(store: StreamUrlStore) {
                                     waiting_keyframe = false;
                                     await_idr = false;
                                     capture_init_from(&p, &drained);
-                                    segment = flv_relay::Segment::new_with_preage(true, preage);
+                                    segment = flv_relay::Segment::new_with_preage(true, preage).with_ttl(stream_ttl_for(&store));
                                     demuxer.reset();
                                     if kept == 0 {
                                         // 理论上到不了这里（EOF 路径已保证有内容）；万一到了，
@@ -2654,7 +2688,7 @@ fn apply_relay_switch<F: Fn()>(
     *stream = body;
     *continuation = true;
     *waiting_keyframe = false;
-    *segment = flv_relay::Segment::new_with_preage(true, preage);
+    *segment = flv_relay::Segment::new_with_preage(true, preage).with_ttl(stream_ttl_for(store));
     crate::tl!(
         "proxy",
         "[proxy] pump #{} SEAMLESS relay swap #{} at offset {}: cut={:?} strict={} relay age {}ms, drained head={} ({} bytes) -> applied {} tags (first kept video ts={:?} keyframe={:?}), dropped {} dup tags, markers v={} a={}, {} clients",
@@ -3350,6 +3384,142 @@ mod tests {
         let elapsed = bumped_at.expect("huya silence must bump gen within 6.5s (old 8s watchdog fails here)");
         assert!(elapsed >= Duration::from_millis(2500), "must not fire before ~3s of silence: {:?}", elapsed);
         assert!(elapsed < Duration::from_millis(6500), "must fire well before the old 8s threshold: {:?}", elapsed);
+    }
+
+    /// 2026-12-11 真机：虎牙 ~180s 签名会话墙（tx/al/hs 三条线都在 lived
+    /// 172-184s 静默停发），旧机制每圈都走 3s 静默看门狗 + 换线 + gen bump +
+    /// 前端整段重载 —— 用户每 3 分钟卡一下。修复：虎牙按 HUYA_STREAM_TTL
+    /// 提前无缝续流（背景中继 + tag 级拼接，无 gen bump、无第二次 FLV 头）。
+    /// 无修复时虎牙 renew_ctx=None，本测试拿不到中继内容而失败。
+    #[actix_web::test]
+    async fn huya_stages_seamless_renewal_before_signature_wall() {
+        std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
+        async fn cdn_huya(tags: Vec<Vec<u8>>, ahead_ms: u32, trickle_marker: u8, hold: Duration) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let tags = tags.clone();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = [0u8; 2048];
+                            let _ = sock.read(&mut buf).await;
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = sock.write_all(head).await;
+                            let mut wire: Vec<u8> = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+                            for t in &tags { wire.extend_from_slice(t); }
+                            let framed = format!("{:x}\r\n", wire.len());
+                            let _ = sock.write_all(framed.as_bytes()).await;
+                            let _ = sock.write_all(&wire).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            let end = tokio::time::Instant::now() + hold;
+                            let mut ts = 10_000u32 + ahead_ms;
+                            while tokio::time::Instant::now() < end {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                ts += 50;
+                                let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0, trickle_marker];
+                                body.extend(std::iter::repeat(0x7Cu8).take(1024));
+                                let mut tag = flv_tag(9, &body);
+                                tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+                                let framed = format!("{:x}\r\n", tag.len());
+                                let _ = sock.write_all(framed.as_bytes()).await;
+                                let _ = sock.write_all(&tag).await;
+                                let _ = sock.write_all(b"\r\n").await;
+                            }
+                            let _ = sock.write_all(b"0\r\n\r\n").await;
+                            let _ = sock.shutdown().await;
+                        });
+                    }
+                }
+            });
+            port
+        }
+        let base_cfg: &[u8] = &[0x17u8, 0x00, 0, 0, 0, 0x01, 0x64, 0x00, 0x28, 0xAA];
+        let idr = |marker: u8, ts: u32| -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x17, 0x01, 0, 0, 0];
+            body.push(marker);
+            body.extend(std::iter::repeat(0x7Bu8).take(2048));
+            let mut tag = flv_tag(9, &body);
+            tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+            tag
+        };
+        let inter = |marker: u8, ts: u32| -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0];
+            body.push(marker);
+            body.extend(std::iter::repeat(0x7Cu8).take(1024));
+            let mut tag = flv_tag(9, &body);
+            tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+            tag
+        };
+        let old_tags = vec![flv_tag(9, base_cfg), idr(0x41, 0)];
+        // 新连接像虎牙 gctex GOP 缓存一样先回吐到直播沿（快于旧流），
+        // 配置与旧流相同 → 去重拼接；trickle 起点领先旧流 300ms。
+        let mut relay_tags = vec![flv_tag(9, base_cfg), idr(0x42, 11_000)];
+        for i in 1..=20u32 { relay_tags.push(inter(0x42, 11_000 + i * 50)); }
+        let old_port = cdn_huya(old_tags, 0, 0x41, Duration::from_secs(30)).await;
+        let relay_port = cdn_huya(relay_tags, 2_000, 0x42, Duration::from_secs(20)).await;
+
+        let store = StreamUrlStore::default();
+        *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", old_port);
+        *store.platform.lock().unwrap() = Some("huya".to_string());
+        *store.room_id.lock().unwrap() = Some("11336726".to_string());
+        *store.huya_follow_http.lock().unwrap() =
+            Some(crate::platforms::common::FollowHttpClient::new().unwrap());
+        let gen_before = store.generation.load(Ordering::SeqCst);
+        *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() =
+            Some(format!("http://127.0.0.1:{}/live.flv", relay_port));
+        let proxy_port = 39958u16;
+        spawn_test_server(store.clone(), proxy_port).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut body = client
+            .get(format!("http://127.0.0.1:{}/live.flv", proxy_port))
+            .send().await.unwrap()
+            .bytes_stream();
+        use futures_util::StreamExt;
+        let mut acc: Vec<u8> = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut ended = false;
+        let mut has_relay_p = false;
+        let mut ts_rewind = false;
+        let mut prev_v_ts = 0u32;
+        let mut scan = 13usize;
+        let mut switched = false;
+        while std::time::Instant::now() < deadline && !switched {
+            match tokio::time::timeout(Duration::from_millis(400), body.next()).await {
+                Ok(Some(Ok(chunk))) => acc.extend_from_slice(&chunk),
+                Ok(Some(Err(e))) => panic!("client stream error (hard resync / hole?): {}", e),
+                Ok(None) => { ended = true; break; }
+                Err(_) => {}
+            }
+            while scan + 11 <= acc.len() {
+                let ttype = acc[scan];
+                let size = ((acc[scan+1] as usize) << 16) | ((acc[scan+2] as usize) << 8) | acc[scan+3] as usize;
+                if scan + 11 + size + 4 > acc.len() { break; }
+                if ttype == 9 && size >= 10 {
+                    let b = &acc[scan+11..scan+11+size];
+                    let ts = ((acc[scan+7] as u32) << 24) | ((acc[scan+4] as u32) << 16)
+                        | ((acc[scan+5] as u32) << 8) | acc[scan+6] as u32;
+                    if b[1] == 0x01 && ts < prev_v_ts { ts_rewind = true; }
+                    if b[1] == 0x01 { prev_v_ts = ts; }
+                    if b[0] == 0x27 && b[5] == 0x42 { has_relay_p = true; }
+                }
+                scan += 11 + size + 4;
+            }
+            if has_relay_p && prev_v_ts > 12_300 { switched = true; }
+        }
+        *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() = None;
+        assert!(!ended, "client response ended mid-test (hard resync instead of seamless splice)");
+        assert!(switched, "huya renew_ctx=None (old path): relay content never spliced in");
+        assert!(!ts_rewind, "video timestamps must stay monotonic across the splice");
+        assert_eq!(
+            store.generation.load(Ordering::SeqCst), gen_before,
+            "seamless renewal must NOT bump generation (old path: silence watchdog + hard reload)"
+        );
+        let flv_heads = acc.windows(3).filter(|w| *w == b"FLV").count();
+        assert_eq!(flv_heads, 1, "exactly one FLV header: seamless splice, no reinit");
+        assert!(prev_v_ts < 16_000, "splice must land on the deduped head, not the relay's live-edge tail: ts={}", prev_v_ts);
     }
 
     /// A renderer joining mid-stream must be handed a decoder-ready primer:

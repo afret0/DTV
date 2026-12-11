@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 /// 斗鱼直链的硬性寿命。
 pub const STREAM_TTL: Duration = Duration::from_secs(300);
+/// 虎牙直链的硬性寿命（2026-12-11 真机：tx/al/hs 三条线都在 ~172-184s 处
+/// 静默停发，签名会话 ~180s 到期）。提前 RENEW_LEAD 建中继无缝续接，
+/// 不再等静默看门狗 + 硬重载（那会让用户每 3 分钟卡一下）。
+pub const HUYA_STREAM_TTL: Duration = Duration::from_secs(180);
 /// 提前多久开始建中继连接。必须大于「CDN 回吐缓冲深度 + 一个 GOP」：
 /// 回吐深度实测 4~10s，GOP 约 2~5s；中继要先追到直播沿、再等到下一个 IDR
 /// 才能做对齐切换，这两步都必须在旧流 EOF 之前完成，否则只能退回会花屏的
@@ -47,6 +51,8 @@ pub struct StreamRenewContext {
     pub room_id: String,
     pub quality: String,
     pub line: Option<String>,
+    pub platform: String,
+    pub follow_http: Option<crate::platforms::common::FollowHttpClient>,
 }
 
 #[derive(Debug)]
@@ -211,6 +217,8 @@ pub struct Segment {
     pub continuation: bool,
     /// 接续段在遇到第一个可用关键帧之前不转发任何内容。
     pub waiting_for_keyframe: bool,
+    /// 本段上游的硬性寿命（斗鱼 300s / 虎牙 180s），决定预取时刻。
+    pub ttl: Duration,
 }
 
 impl Segment {
@@ -223,7 +231,12 @@ impl Segment {
     /// 才开始建连 —— 那 1 秒多的空档就是「转圈」。
     pub fn new_with_preage(continuation: bool, preage: Duration) -> Self {
         let started_at = Instant::now().checked_sub(preage).unwrap_or_else(Instant::now);
-        Self { started_at, continuation, waiting_for_keyframe: continuation }
+        Self { started_at, continuation, waiting_for_keyframe: continuation, ttl: STREAM_TTL }
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
     }
 
     /// 当前段已经跑了多久（日志/诊断用）。
@@ -232,7 +245,7 @@ impl Segment {
     }
 
     pub fn should_prefetch(&self) -> bool {
-        self.started_at.elapsed() + RENEW_LEAD >= STREAM_TTL
+        self.started_at.elapsed() + RENEW_LEAD >= self.ttl
     }
 }
 
@@ -255,6 +268,30 @@ pub async fn acquire_douyu_stream(
     client: &Client,
 ) -> Result<(UpstreamBody, String), String> {
     acquire_douyu_stream_variant(ctx, client, None).await
+}
+
+/// 虎牙无缝续流：在当前生效线路上重签（不换线）+ 建连。签名年龄戳同步刷新，
+/// 避免静默看门狗/换线判定把刚续上的流误判成过期。
+pub async fn acquire_huya_stream(
+    ctx: &StreamRenewContext,
+    client: &Client,
+) -> Result<(UpstreamBody, String), String> {
+    let fh = ctx.follow_http.as_ref().ok_or_else(|| "huya: no follow http client".to_string())?;
+    let quality = if ctx.quality.is_empty() { None } else { Some(ctx.quality.as_str()) };
+    let url = crate::platforms::huya::stream_url::fetch_huya_flv_url(
+        fh, &ctx.room_id, quality, ctx.line.as_deref(),
+    )
+    .await
+    .map_err(|e| format!("重新取流失败: {}", e))?;
+    let response = crate::proxy::build_upstream_request(client, &url)
+        .send()
+        .await
+        .map_err(|e| format!("连接上游失败: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("上游返回 {}", response.status()));
+    }
+    crate::proxy::note_huya_sign_now();
+    Ok((Box::pin(response.bytes_stream()), url))
 }
 
 /// `want_variant`：期望的变体签名。服务端偶尔会下发与当前播放不同的变体，
@@ -695,7 +732,10 @@ pub async fn open_staged_relay(
             }
             (Box::pin(response.bytes_stream()) as UpstreamBody, u)
         }
-        None => acquire_douyu_stream_variant(ctx, client, want_variant).await?,
+        None => match ctx.platform.as_str() {
+            "huya" => acquire_huya_stream(ctx, client).await?,
+            _ => acquire_douyu_stream_variant(ctx, client, want_variant).await?,
+        },
     };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let consumed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
