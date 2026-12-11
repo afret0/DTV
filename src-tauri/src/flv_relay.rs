@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 
 /// 斗鱼直链的硬性寿命。
 pub const STREAM_TTL: Duration = Duration::from_secs(300);
-/// 虎牙直链的硬性寿命（2026-12-11 真机：tx/al/hs 三条线都在 ~172-184s 处
-/// 静默停发，签名会话 ~180s 到期）。提前 RENEW_LEAD 建中继无缝续接，
-/// 不再等静默看门狗 + 硬重载（那会让用户每 3 分钟卡一下）。
-pub const HUYA_STREAM_TTL: Duration = Duration::from_secs(180);
+/// 虎牙直链的硬性寿命（2026-12-11 真机：tx/al/hs 三条线都会静默停发、TCP 不断开，
+/// 签名会话墙**不固定**：14:43 场 172-184s，15:59 场 139.5s）。按最早实测墙
+/// 139.5s 倒推：TTL 120s - RENEW_LEAD 20s = ~100s 预取拼接，余量 ≥39s。
+/// 180s 旧值（160s 预取）会漏掉 <160s 的墙，用户仍看到缓冲烧干后的 ~1s 转圈。
+pub const HUYA_STREAM_TTL: Duration = Duration::from_secs(120);
 /// 提前多久开始建中继连接。必须大于「CDN 回吐缓冲深度 + 一个 GOP」：
 /// 回吐深度实测 4~10s，GOP 约 2~5s；中继要先追到直播沿、再等到下一个 IDR
 /// 才能做对齐切换，这两步都必须在旧流 EOF 之前完成，否则只能退回会花屏的

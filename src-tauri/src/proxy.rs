@@ -797,7 +797,7 @@ fn ensure_pump(store: StreamUrlStore) {
                         p.primer.lock().unwrap().clear_pending();
                     }
 
-                    // 斗鱼直链固定 300s 后 EOF、虎牙 ~180s 签名会话到期停发。
+                    // 斗鱼直链固定 300s 后 EOF、虎牙签名会话墙 139-184s 不定。
                     // 登记了续流上下文（斗鱼/虎牙）才做无缝接续；B站/抖音保持
                     // 原有一次性直通 + 断线重签路径。
                     let renew_ctx = stream_renew_context(&store);

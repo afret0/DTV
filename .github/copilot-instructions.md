@@ -160,12 +160,15 @@ open /Applications/DTV.app
 
 四层机制，全在既有看门狗/续流体系内，别另起炉灶：
 
-- **无缝续流是第一层（3.1.97 起）**：虎牙 ~180s 签名会话墙（2026-12-11 真机
-  HUYA/11336726：tx→al→hs 三条线都在 lived 172-184s 静默停发、TCP 不断开，
-  换线毫无意义）。复用斗鱼续流机器：`stream_renew_context`（原 douyu_renew_context）
+- **无缝续流是第一层（3.1.97 起）**：虎牙签名会话墙**不固定**（2026-12-11 真机
+  HUYA/11336726：14:43 场 tx→al→hs 三条线都在 lived 172-184s 静默停发、TCP 不断开；
+  15:59 场同房间 139.5s 就停 —— 换线毫无意义）。复用斗鱼续流机器：
+  `stream_renew_context`（原 douyu_renew_context）
   给虎牙也发上下文（room_id + quality(可空) + 生效线 `huya_fallback_line.or(line)` +
-  `huya_follow_http`，启动时必有），`Segment::with_ttl(HUYA_STREAM_TTL=180s)` 在
-  ~160s 预取、`acquire_huya_stream` 在**当前线重签不换线**（`fetch_huya_flv_url`
+  `huya_follow_http`，启动时必有），`Segment::with_ttl(HUYA_STREAM_TTL)`
+  **3.1.98 起 120s**（180s 旧值 160s 预取漏掉 <160s 的墙，缓冲烧干仍转圈 ~1s；
+  120s-20s lead = ~100s 预取，对最早实测墙 139.5s 余量 ≥39s）、
+  `acquire_huya_stream` 在**当前线重签不换线**（`fetch_huya_flv_url`
   非 rotating 版）+ `note_huya_sign_now()` 刷签名戳（否则 160s 续流后 age 逼近
   240s 会误触发换线判定）。同配置走去重拼接、异配置走严格 K+积压 IDR 预锁
   （3.1.95 机制），无 gen bump、无前端重载、无第二次 FLV 头。回归测试
