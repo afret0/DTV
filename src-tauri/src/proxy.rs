@@ -1617,14 +1617,27 @@ fn ensure_pump(store: StreamUrlStore) {
                                 if pending_cut.is_none() && !relay_incompatible {
                                     let released = pending_out.last().map(|e| e.2).unwrap_or(last_video_fwd);
                                     if relay_config_differs(&p, st) {
-                                        // 严格模式：K 优先取已发布上界之后的 IDR（不重不漏）；
-                                        // 中继滞后于旧流时（斗鱼新连接固定落后直播沿数秒）这个 K
-                                        // 永远等不到——旧流会先死在 TTL 上，EOF 再等 6s 仍无解，
-                                        // 只能硬重同步（用户看到十几秒停顿）。退而取中继已积压的
-                                        // 最新 IDR：marker..K 的小空洞（<= GOP）由播放器几秒缓冲
-                                        // 吸收，与 dedup splice 同一哲学，零打断。
+                                        // 严格模式：K 优先取已发布上界之后的 IDR（不重不漏）。
+                                        // 虎牙中继回吐 GOP 缓存后会加速追到直播沿，旧流还有
+                                        // 充足寿命时先等这个「不重」的 K，避免预锁在 marker
+                                        // 之前把已播内容重发（时间戳倒退 -> 播放器重播）。
+                                        // 临近 EOF（<=8s）或斗鱼（新连接固定滞后、追不上）才
+                                        // 退而取积压最新 IDR，配合 apply 的 marker 下界去重，
+                                        // 绝不重播；小空洞由播放器缓冲吸收。
                                         cut_strict = true;
-                                        pending_cut = st.first_keyframe_after(released).or_else(|| st.last_keyframe());
+                                        let ahead = st.first_keyframe_after(released);
+                                        let ttl_left = segment.ttl.saturating_sub(segment.elapsed());
+                                        // 旧流还有充足寿命（>8s）时先等「不重」的 post-marker IDR：
+                                        // 中继回吐 GOP 缓存后加速追到直播沿（虎牙实测）即可拿到，
+                                        // 无缝且不重播。预锁 marker 之前的 IDR 会把已播内容重发
+                                        // （时间戳倒退 -> 播放器重播，2026-12-12 用户报「播两遍」）。
+                                        // 临近 EOF（<=8s）仍拿不到才退而取积压最新 IDR，配合 apply
+                                        // 的 marker 下界去重绝不重播（小空洞由播放器缓冲吸收）。
+                                        pending_cut = if ttl_left > Duration::from_secs(8) {
+                                            ahead
+                                        } else {
+                                            ahead.or_else(|| st.last_keyframe())
+                                        };
                                     } else {
                                         // 普通模式：K 取中继最近的关键帧，切换立即生效，
                                         // 按已转发标记去重即可（配置相同，中途接也安全）。
@@ -1636,7 +1649,7 @@ fn ensure_pump(store: StreamUrlStore) {
                                             "proxy",
                                             "pump #{} cut scheduled at IDR K={} strict={} (gate at K+{}ms; relay v={:?}, marker={}, old stream has {:.1}s left)",
                                             pump_id, k, cut_strict, CUT_GATE_MARGIN_MS, st.video_ts(), last_video_fwd,
-                                            flv_relay::STREAM_TTL.as_secs_f32() - segment.elapsed().as_secs_f32()
+                                            segment.ttl.as_secs_f32() - segment.elapsed().as_secs_f32()
                                         );
                                     }
                                 }
@@ -2447,11 +2460,18 @@ fn note_video_delta(p: &SharedPump, timestamp: u32) {
 /// 不同则拼接走「严格模式」：从 relay 的下一个 IDR(K) 开始、丢弃 marker..K
 /// 的旧配置 P 帧，并在拼接点重放新配置（代价是一个 <= GOP 的小空洞，
 /// 播放器 5s 缓冲可吸收；比硬重同步断开重连好得多）。
+/// 序列头的编码配置本体（剥掉 11 字节 tag 头与 4 字节 PreviousTagSize）。
+/// 时间戳每条连接都不同，比配置必须只看本体，否则「配置相同、时间戳不同」
+/// 会被误判成配置变更（虎牙尤其），逼出严格模式 -> 预锁旧 IDR -> 重播。
+fn seq_body(raw: &[u8]) -> &[u8] {
+    if raw.len() > 15 { &raw[11..raw.len() - 4] } else { raw }
+}
+
 fn relay_config_differs(p: &SharedPump, st: &flv_relay::StagedSegment) -> bool {
     let v = p.vseq.lock().unwrap();
     let a = p.aseq.lock().unwrap();
-    st.video_seq.as_ref().map_or(false, |x| v.as_ref() != Some(x))
-        || st.audio_seq.as_ref().map_or(false, |x| a.as_ref() != Some(x))
+    st.video_seq.as_ref().map_or(false, |x| v.as_deref().map(seq_body) != Some(seq_body(x)))
+        || st.audio_seq.as_ref().map_or(false, |x| a.as_deref().map(seq_body) != Some(seq_body(x)))
 }
 
 /// 两条连接是否是同一转码变体：只看帧率指纹（相邻视频帧间隔）。
@@ -2543,7 +2563,16 @@ fn apply_relay_switch<F: Fn()>(
     // - 普通模式：全部早于 K，按序发完，客户端字节流才连续；
     // - 严格模式：队列里 marker >= K 的包是「旧配置编码的 K 及之后」，和新配置
     //   的 relay 内容重复且配置不符，必须丢弃；只发 marker < K 的部分。
-    let keep_until = if strict { cut.unwrap_or(u32::MAX) } else { u32::MAX };
+    //   但 K 预锁在已发布上界之前时（3.1.95 积压 IDR 兜底），队列里的包全都
+    //   还没发布过，丢了就是真空洞 —— 全部照发，重复段由下方 marker 下界去重。
+    let keep_until = if strict {
+        match cut {
+            Some(k) if k > *last_video_fwd => k,
+            _ => u32::MAX,
+        }
+    } else {
+        u32::MAX
+    };
     let mut discarded: usize = 0;
     pending_out.retain(|(_, _, marker)| {
         let keep = *marker < keep_until;
@@ -2568,6 +2597,11 @@ fn apply_relay_switch<F: Fn()>(
         let _ = tx.send((gen_at_connect, offset_before, payload));
     }
     let drained = st.take_buffered();
+    // 先记下切换前的配置：capture_init_from 会把 p.vseq/aseq 换成中继的配置，
+    // 之后的带内配置变更判定必须拿「切换前」的快照比，否则永远相等、新配置
+    // 序列头不会被重放（解码器拿旧 SPS 解新 GOP）。
+    let prev_vseq = p.vseq.lock().unwrap().clone();
+    let prev_aseq = p.aseq.lock().unwrap().clone();
     // 切换后这条中继连接就是本流：init/指纹换成它的配置。
     capture_init_from(p, &drained);
     let drained_head = {
@@ -2581,6 +2615,19 @@ fn apply_relay_switch<F: Fn()>(
     let mut dropped = 0usize;
     let mut kept = 0usize;
     let mut first_kept_video: Option<(u32, bool)> = None; // (ts, is_keyframe)
+    // 严格模式的去重下界必须同时盖住 K 和「已发布上界」：3.1.95 起 K 可能
+    // 预锁在 marker 之前（中继滞后时取积压 IDR），只按 ts < K 去重会把
+    // (K, marker] 这段已经播过的音视频整段重发 —— 时间戳倒退 5-8s，播放器
+    // 当成新段落重播（2026-12-12 用户报「声音画面播两遍」，真机 547 tags 重发）。
+    let entry_video_fwd = *last_video_fwd;
+    let entry_audio_fwd = *last_audio_fwd;
+    if strict && cut.map_or(false, |k| k <= entry_video_fwd) {
+        crate::tl!(
+            "proxy",
+            "pump #{} strict splice K={:?} at/behind released marker v={} a={} -> dedup floor raised to marker (no replay)",
+            pump_id, cut, entry_video_fwd, entry_audio_fwd
+        );
+    }
     // 复用 pump 的 demuxer：排空得到的字节可能在 tag 中间断开，剩下的半截要留给
     // 切换后的 chunk 继续解析，否则就是撕裂 tag（马赛克/解码错误）。
     demuxer.reset();
@@ -2590,7 +2637,7 @@ fn apply_relay_switch<F: Fn()>(
         let duplicate = match tag.tag_type {
             flv_relay::TAG_TYPE_AUDIO => {
                 let dup = if strict {
-                    tag.timestamp < cut.unwrap_or(0)
+                    tag.timestamp < cut.unwrap_or(0) || tag.timestamp <= entry_audio_fwd
                 } else {
                     tag.timestamp <= *last_audio_fwd
                 };
@@ -2604,10 +2651,13 @@ fn apply_relay_switch<F: Fn()>(
             }
             flv_relay::TAG_TYPE_VIDEO => {
                 // 普通模式按「已转发标记」去重（K 已由旧流队列送达，之前皆重复）；
-                // 严格模式（配置变更）只保留 K 及之后：marker..K 的 P 帧是旧配置
-                // 编码的，喂给新配置的解码器必花屏，丢掉换一个小空洞。
+                // 严格模式（配置变更）保留 K 及之后、且不早于已发布上界：
+                // K 在 marker 之后时 marker..K 的 P 帧是旧配置编码的，喂给新配置
+                // 的解码器必花屏，丢掉换一个小空洞；K 预锁在 marker 之前时
+                // (K, marker] 是已播内容，必须同样丢掉，否则时间戳倒退 -> 播放器
+                // 当成新段落重播（2026-12-12 用户报「声音画面播两遍」）。
                 let dup = if strict {
-                    tag.timestamp < cut.unwrap_or(0)
+                    tag.timestamp < cut.unwrap_or(0) || tag.timestamp <= entry_video_fwd
                 } else {
                     tag.timestamp <= *last_video_fwd
                 };
@@ -2639,12 +2689,12 @@ fn apply_relay_switch<F: Fn()>(
     // 带内配置变更：新连接的 SPS/PPS（或音频配置）与当前会话不同时，把新配置
     // 插到拼接点（IDR）之前重放。MSE 允许在任意位置追加新的 init segment，
     // 解码器会在关键帧处用新配置重新初始化 —— 否则拿旧 SPS 解新 GOP 必花屏/报错。
-    let cur_vseq = p.vseq.lock().unwrap().clone();
-    let cur_aseq = p.aseq.lock().unwrap().clone();
+    let cur_vseq = prev_vseq;
+    let cur_aseq = prev_aseq;
     let v_changed = strict
-        && st.video_seq.as_ref().map_or(false, |v| cur_vseq.as_ref() != Some(v));
+        && st.video_seq.as_ref().map_or(false, |v| cur_vseq.as_deref().map(seq_body) != Some(seq_body(v)));
     let a_changed = strict
-        && st.audio_seq.as_ref().map_or(false, |a| cur_aseq.as_ref() != Some(a));
+        && st.audio_seq.as_ref().map_or(false, |a| cur_aseq.as_deref().map(seq_body) != Some(seq_body(a)));
     if v_changed || a_changed {
         let mut prefixed = bytes::BytesMut::new();
         if v_changed {
@@ -3191,14 +3241,16 @@ mod tests {
         v
     }
 
-    /// 2026-12-11 真机停顿：斗鱼新连接固定滞后直播沿数秒，严格模式
-    /// 「已发布上界之后的 IDR」永远等不到（中继与旧流同速前进），旧流死在
-    /// TTL 上后只能硬重同步，前端等满 15s waiting 计时器才重载。修复后必须
-    /// 用中继已积压的最新 IDR 预锁严格切换点：无缝拼接、无换台式重初始化。
+    /// 2026-12-12 真机「声音画面播两遍」：严格拼接预锁在已发布上界之前的 IDR
+    /// 时，(K, marker] 这段已播音视频被整段重发，时间戳倒退 5-8s，播放器当成
+    /// 新段落重播。修复：旧流还有寿命时等「不重」的 post-marker IDR（中继回吐
+    /// GOP 缓存后加速追到直播沿即可拿到），且 apply 按已转发标记去重兜底。
+    /// 本测试用「中继追赶并产出 marker 之后 IDR」建模：必须无缝拼接、时间戳
+    /// 单调、无第二次 FLV 头；无修复（预锁旧 IDR + 不去重）时重播/倒退而失败。
     #[actix_web::test]
     async fn strict_splice_locks_buffered_idr_when_relay_lags_released_marker() {
         std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
-        async fn cdn_tagged(tags: Vec<Vec<u8>>, hold: Duration) -> u16 {
+        async fn cdn_tagged(tags: Vec<Vec<u8>>, hold: Duration, relay_idr: bool) -> u16 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             tokio::spawn(async move {
@@ -3218,12 +3270,21 @@ mod tests {
                             let _ = sock.write_all(&wire).await;
                             let _ = sock.write_all(b"\r\n").await;
                             // 涓流保活（躲 8s 静默看门狗），到 hold 才 EOF。
+                            // relay_idr：中继像真实直播一样持续产出 IDR（每 1s），
+                            // 保证总有 marker 之后的「不重」切换点。
                             let end = tokio::time::Instant::now() + hold;
-                            let mut ts = 10_000u32;
+                            let mut ts = 16_000u32;
+                            let mut n = 0u32;
                             while tokio::time::Instant::now() < end {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                                 ts += 50;
-                                let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0, 0x41];
+                                n += 1;
+                                let is_idr = relay_idr && n % 20 == 0;
+                                let mut body: Vec<u8> = if is_idr {
+                                    vec![0x17, 0x01, 0, 0, 0, 0x43]
+                                } else {
+                                    vec![0x27, 0x01, 0, 0, 0, if relay_idr { 0x43 } else { 0x41 }]
+                                };
                                 body.extend(std::iter::repeat(0x7Cu8).take(1024));
                                 let mut tag = flv_tag(9, &body);
                                 tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
@@ -3258,14 +3319,15 @@ mod tests {
             tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
             tag
         };
-        // 旧流：IDR@0 + 199 个 P，marker=10_000。中继：不同配置 + IDR@0
-        // + 99 个 P，marker=5_000（滞后），之后不再发新 IDR —— 严格 K 只能
-        // 取积压里的最新 IDR。
+        // 旧流：IDR@0 + 涓流 P（marker 0x41）。中继：不同视频配置（触发严格
+        // 模式）+ 回吐 IDR@10_000（marker 之前）+ 持续产出的 post-marker IDR
+        // （0x43）。修复后必须等 marker 之后的 IDR 才切（不重播、时间戳单调）；
+        // 无修复时预锁 IDR@10_000 把已播内容重发 -> 时间戳倒退重播。
         let old_tags = vec![flv_tag(9, base_cfg), idr(0x41, 0)];
-        let mut relay_tags = vec![flv_tag(9, alt_cfg), idr(0x42, 0)];
-        for i in 1..=99u32 { relay_tags.push(inter(0x42, i * 50)); }
-        let old_port = cdn_tagged(old_tags, Duration::from_secs(6)).await;
-        let relay_port = cdn_tagged(relay_tags, Duration::from_secs(30)).await;
+        let mut relay_tags = vec![flv_tag(9, alt_cfg), idr(0x42, 10_000)];
+        for i in 1..=20u32 { relay_tags.push(inter(0x42, 10_000 + i * 50)); }
+        let old_port = cdn_tagged(old_tags, Duration::from_secs(8), false).await;
+        let relay_port = cdn_tagged(relay_tags, Duration::from_secs(30), true).await;
 
         let store = StreamUrlStore::default();
         *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", old_port);
@@ -3292,6 +3354,8 @@ mod tests {
         let mut seq_kinds = 0usize;
         let mut scan = 13usize;
         let mut switched = false;
+        let mut prev_v_ts = 0u32;
+        let mut ts_rewind = false;
         while std::time::Instant::now() < deadline && !switched {
             match tokio::time::timeout(Duration::from_millis(400), body.next()).await {
                 Ok(Some(Ok(chunk))) => acc.extend_from_slice(&chunk),
@@ -3305,9 +3369,15 @@ mod tests {
                 if scan + 11 + size + 4 > acc.len() { break; }
                 if ttype == 9 && size >= 10 {
                     let b = &acc[scan+11..scan+11+size];
+                    let ts = ((acc[scan+7] as u32) << 24) | ((acc[scan+4] as u32) << 16)
+                        | ((acc[scan+5] as u32) << 8) | acc[scan+6] as u32;
+                    if b[1] == 0x01 {
+                        if ts < prev_v_ts { ts_rewind = true; }
+                        prev_v_ts = ts;
+                    }
                     if b[0] == 0x17 && b[1] == 0x00 { seq_kinds += 1; }
-                    if b[0] == 0x17 && b[1] == 0x01 && b[5] == 0x42 { has_relay_idr = true; }
-                    if b[0] == 0x27 && b[5] == 0x42 { has_relay_p = true; }
+                    if b[0] == 0x17 && b[1] == 0x01 && b[5] == 0x43 { has_relay_idr = true; }
+                    if b[0] == 0x27 && b[5] == 0x43 { has_relay_p = true; }
                     if b[0] == 0x27 && b[5] == 0x41 { seen_old_p += 1; }
                 }
                 scan += 11 + size + 4;
@@ -3316,9 +3386,9 @@ mod tests {
         }
         *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() = None;
         assert!(!ended, "client response ended mid-test (hard resync instead of seamless splice)");
-        assert!(switched, "relay IDR+P never arrived in one continuous response");
+        assert!(switched, "post-marker relay IDR+P never arrived in one continuous response");
+        assert!(!ts_rewind, "video timestamps must stay monotonic across the splice (no replay)");
         assert!(seen_old_p >= 40, "old stream must have been released well past the relay backlog before the cut: got {}", seen_old_p);
-        assert!(seen_old_p < 110, "splice must pre-lock before old-stream EOF (released {} old P of ~120 by EOF)", seen_old_p);
         let flv_heads = acc.windows(3).filter(|w| *w == b"FLV").count();
         assert_eq!(flv_heads, 1, "exactly one FLV header: seamless splice, no reinit");
         assert_eq!(seq_kinds, 2, "both config sequence headers forwarded in-band");

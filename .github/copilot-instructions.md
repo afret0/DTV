@@ -111,6 +111,30 @@ open /Applications/DTV.app
   确认启动时间在替换之后。
 - 只动 `/Applications`，与 apk 构建无 cargo 锁冲突；放在 dmg 之后即可。
 
+## 主窗口隐形自愈（3.1.99 起，改窗口/状态记忆前先读）
+
+用户报「mac app 没反应了 没画面了」但进程活着、有声音：真机取证（2026-12-12）是
+**窗口状态文件把 main 记成 4×4 像素 + 屏幕外坐标**（外接 4K 屏负坐标系，
+`~/Library/Application Support/com.dtv.app/.window-state.json`）。
+tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 macOS 退出动画/
+显示器重排瞬间的畸形值），RunEvent::Exit 落盘，下次启动盲恢复 → 隐形窗口。
+
+- 自愈在 `lib.rs heal_main_window_geometry`（desktop only）：**必须事件驱动**——
+  setup 里立即查一次 + 监听 main 的 `Resized/Moved`，畸形几何出现即治。
+  真机实测（2026-12-12）：插件恢复走 on_webview_ready，**晚于 setup**，
+  只在 setup 查一次会先看到健康默认值、随后被坏状态覆盖（第一版就这样白修）。
+  判定：尺寸 <200×150 或不与任何 `available_monitors` 相交 → 重置 1440×810（conf 默认）
+  并**显式居中到主显示器**（primary_monitor 物理坐标算居中再 set_position；
+  `center()` 按「当前显示器」居中，双屏下实测落到半出屏的位置，别用它），
+  打 `[window] skip` 日志；每次启动最多治 3 次（实测恢复与治愈的事件会互相覆盖
+  2-3 轮才收敛；也防用户故意缩超小窗时被无限顶回）。**别删这个守卫**；kill -9 替换
+  流水线不触发 Exit 落盘，坏状态一旦写出会跨启动传染，只能靠自愈兜底。
+  本机双屏布局（NSScreen 实测）：内建 1920×1200 逻辑 @(0,0)，Mi TV 1920×1080 @(-1920,68)
+  在左侧——用户常把窗口放电视屏，负坐标本身不是病，**尺寸个位数/完全不相交才是**。
+- 现场急救（不改代码）：AX 的 Window 菜单「Move to Built-in Display」能把隐形窗拉回主屏；
+  状态文件可直接改 main 为 1440×810 居中（app 运行中改安全：插件只在启动读、退出写）。
+- 排查口诀：`pgrep -x dtv` 活着 + AX 树正常 + 坐标全负/尺寸个位数 = 隐形窗口，不是 WebView 挂。
+
 ## 版本号
 
 用户可感知的改动要**同步 bump 三处**：`package.json`、`web/package.json`、`src-tauri/tauri.conf.json`。
@@ -170,11 +194,25 @@ open /Applications/DTV.app
   120s-20s lead = ~100s 预取，对最早实测墙 139.5s 余量 ≥39s）、
   `acquire_huya_stream` 在**当前线重签不换线**（`fetch_huya_flv_url`
   非 rotating 版）+ `note_huya_sign_now()` 刷签名戳（否则 160s 续流后 age 逼近
-  240s 会误触发换线判定）。同配置走去重拼接、异配置走严格 K+积压 IDR 预锁
-  （3.1.95 机制），无 gen bump、无前端重载、无第二次 FLV 头。回归测试
+  240s 会误触发换线判定）。同配置走去重拼接、异配置走严格拼接，无 gen bump、
+  无前端重载、无第二次 FLV 头。回归测试
   `huya_stages_seamless_renewal_before_signature_wall`（renew_ctx=None 旧路径时失败）。
   静默看门狗/huya-upstream-lost/换线只在续流被禁用（饿死 streak≥3）或连续失败
   ≥5 次升级后才走 —— 随机早死（如 58s/72s）仍靠它们兜底。
+- **拼接绝不能重播（3.1.99 起，改这块前先读）**：严格拼接预锁在「已发布上界
+  marker」之前的 IDR 时，(K, marker] 这段已播音视频若被重发，时间戳倒退 5-8s，
+  播放器当成新段落**重播**（2026-12-12 用户报「声音画面播两遍」，真机一次重发
+  547 tags）。三道防线：① `relay_config_differs` / 带内配置变更判定只比序列头
+  **本体**（`seq_body` 剥 11 字节 tag 头 + 4 字节 PreviousTagSize）——序列头时间戳
+  每条连接都不同，按整 tag 比会把「配置相同」误判成变更、逼出严格模式（虎牙
+  每次续流都被误判 strict 的根因）；② 调度器旧流还有寿命（ttl_left>8s）时**等
+  marker 之后的 IDR**（中继回吐 GOP 缓存后加速追到直播沿即可拿到），临近 EOF
+  才退而预锁积压 IDR；③ `apply_relay_switch` 严格模式去重下界 = max(K, 已转发
+  marker)，音视频都按 `entry_*_fwd` 兜底，K 在 marker 之前时队列里的旧包全照发
+  （丢了是真空洞）。带内配置重放必须用 capture_init_from **之前**的 prev_vseq/aseq
+  快照比（之后 p.vseq 已被换成中继配置，永远相等）。回归测试
+  `strict_splice_locks_buffered_idr_when_relay_lags_released_marker`（断言时间戳
+  单调；还原「预锁旧 IDR + 无 marker 下界」时倒退失败）。
 - **代理自动换线**（`proxy.rs` + `huya/stream_url.rs`）：重签仍被拒（fresh 判定 =
   `huya_sign_age_ms() < 240s`）或短命会话（`session_bytes>0 && lived<60s`）→
   `fetch_huya_flv_url_rotating` 按候选序 tx→al→hs 循环换线。生效线路存

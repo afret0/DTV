@@ -18,7 +18,7 @@ use std::env;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 mod version_check;
@@ -277,6 +277,67 @@ fn open_in_default_browser(app: tauri::AppHandle, url: String) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+#[cfg(not(target_os = "android"))]
+fn heal_main_window_geometry(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let attempts = AtomicU32::new(0);
+    let check = move |w: &tauri::WebviewWindow| {
+        if attempts.load(Ordering::SeqCst) >= 3 {
+            return;
+        }
+        let (Ok(size), Ok(pos)) = (w.inner_size(), w.outer_position()) else {
+            return;
+        };
+        let degenerate = size.width < 200 || size.height < 150;
+        let monitors = w.available_monitors().unwrap_or_default();
+        let off_screen = !degenerate
+            && !monitors.iter().any(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                let (mx, my) = (mp.x as i64, mp.y as i64);
+                let (x, y) = (pos.x as i64, pos.y as i64);
+                let (w, h) = (size.width as i64, size.height as i64);
+                x < mx + ms.width as i64 && x + w > mx && y < my + ms.height as i64 && y + h > my
+            });
+        if !degenerate && !off_screen {
+            return;
+        }
+        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::tl!(
+            "window",
+            "[window] skip, 窗口几何不可用, 重置为默认 1440x810 居中, attempt: {}, size: {}x{}, pos: ({}, {}), degenerate: {}, offScreen: {}, monitors: {}",
+            n, size.width, size.height, pos.x, pos.y, degenerate, off_screen, monitors.len()
+        );
+        if let Ok(Some(m)) = w.primary_monitor() {
+            let scale = m.scale_factor();
+            let pw = (1440.0 * scale) as u32;
+            let ph = (810.0 * scale) as u32;
+            let mp = m.position();
+            let ms = m.size();
+            let x = mp.x + (ms.width as i32 - pw as i32) / 2;
+            let y = mp.y + (ms.height as i32 - ph as i32) / 2;
+            let _ = w.set_size(tauri::PhysicalSize::new(pw, ph));
+            let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        } else {
+            let _ = w.set_size(tauri::LogicalSize::new(1440.0, 810.0));
+            let _ = w.center();
+        }
+    };
+    check(&window);
+    let event_window = window.clone();
+    window.on_window_event(move |e| {
+        if matches!(
+            e,
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
+        ) {
+            check(&event_window);
+        }
+    });
+}
+
 // Main function corrected
 pub fn run_app() {
     logging::init();
@@ -321,6 +382,8 @@ pub fn run_app() {
                         }
                     }
                 }
+                #[cfg(not(target_os = "android"))]
+                heal_main_window_geometry(_app.handle());
                 Ok(())
             })
             .manage(client) // Manage the reqwest client
