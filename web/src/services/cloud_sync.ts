@@ -205,6 +205,9 @@ export function buildCloudPayload(appVersion?: string | null): LanSyncPayload {
 
 function applyCloudPayload(payload: LanSyncPayload) {
   const now = Date.now();
+  // 合并前先按本地现状落一次 ledger：取关/删分组这类本地删除必须先变成墓碑，
+  // 否则紧随其后的 pull 合并会把云端旧条目当新增复活（墓碑只在 push 时落盘就晚了）。
+  reStampLedger(now);
   const result = reconcileCloudSync(window.localStorage, payload, loadCloudLedger(), now, ledgerSeedAt());
   saveCloudLedger(result.ledger);
   return { changed: result.changed, ...result.stats, now };

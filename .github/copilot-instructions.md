@@ -155,6 +155,28 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 - 构建或验证失败：不 commit 不 push，先报告失败原因。push 遇远程更新 / hooks 拦截：停下报告，不 force、不 amend。
 - 用户当轮明确说「不要构建 / 不要提交 / 不要 push」时以当轮指示为准；只读任务不触发本流程。
 
+## 切房加载会话（3.1.100 起，改 reloadStream 前先读）
+
+`reloadStream`（main_player.tsx）的会话/排队契约，快速切房竞态的修复点：
+
+- **入口先 bump 会话再查 in-flight**：`++sessionSeqRef` 在 `reloadInFlightRef` 检查**之前**。
+  排队的新请求立刻作废在途的旧房间加载（旧加载在下一个 `isSessionActive` 检查点退出），
+  不用等旧流整套取流+挂载完。`disposedRef` 为 true 直接 return。
+- **finally 里的 pending 必须走 `reloadStreamRef.current`**（最新闭包），不能用本次
+  `reloadStream` 闭包：排队请求若用旧房间闭包重跑，会反复加载旧房间、新房间永远轮不到
+  （真机 2026-12-25 实锤：retarget 到 huya:333003 后连续两次 `reloadStream failed
+  [DOUYIN/88486261710]`，8s timeout）。
+- **四个平台的软切 catch 必须先 `isSessionActive` 再 destroyPlayer**：被取代的旧会话
+  switchURL 失败时若无守卫，会把新会话刚挂好的播放器摧毁。
+- **mountPlayer 动态 import 后再查一次会话**；构造后发现被取代时销毁自己的 player，
+  且只有 `playerRef.current === player` 才置 null（并发会话下别清掉新会话的引用）。
+- 旧房间取流 helper 的 `set_stream_url_cmd/start_proxy` 发生在会话检查点**之前**，
+  无法插守卫（在 platforms/ helper 里）；安全性靠时序：新会话自己的 stop+fetch+set
+  总在旧 helper 的 set 之后覆盖它，挂载本身有会话守卫。改 helper 时序前先想清楚这点。
+- 回归验证配方：dev server + Playwright mock `get_stream_url_with_quality_cmd` 延迟
+  1.5s，点房间 A 后 500ms 点房间 B，断言最后一次 fetch/set_stream_url_cmd 的 roomId
+  是 B、且 B 的首次 fetch 之后没有 A 的 fetch（会话目录 files/race_test.py 先例）。
+
 ## 播放器音量语义（改这块前先读）
 
 房间 key = `` `${platform}/${roomId}` ``。存储契约在 `constants.ts`：
@@ -396,6 +418,11 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
   `/dtv/config-sync.json` 必 500；已用 MOVE 把误传文件移进新建目录修复，存量数据不丢。
 - **条目级增量合并**：local / remote / prevItems 按 id 求并集，胜者按 ledger 时间戳。
 - **remote 里没有 ≠ 删除**；只有显式 `deletions` 才打 tombstone。
+- **合并前必须先 `reStampLedger`**（3.1.100 起，`applyCloudPayload` 内）：墓碑只在 push 时
+  落盘就晚了——取关后 5s change 轮先 pull 合并，本地已删条目还没有墓碑，云端旧条目
+  直接当新增复活（真机 2026-12-27 实锤：取关可可罗后 `新增 1` 复活）。先按本地现状
+  stamp（消失的 id 打墓碑、改动的 id 时间戳推到 now），再 reconcile，删除才能赢过
+  云端旧条目并随 push 传给其它设备。**别把 reStampLedger 挪回 push-only**。
 - `followListOrder` 由 `rebuildFollowOrder` 重建，不要手工拼。
 - 身份规则：分组**按名字**折叠（`foldRemoteFoldersByName`，同名不同 id 折进本地 id、成员求并）；
   主播**同平台 + 同昵称（小写）不同 id 视为重复并跳过**（`dropRemoteStreamerTwins`，

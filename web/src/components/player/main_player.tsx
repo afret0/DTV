@@ -893,6 +893,8 @@ export function MainPlayer({
         import("@/components/player/plugins")
       ]);
 
+      if (!isSessionActive(sessionId)) return;
+
       const FlvPlugin: any = (flvMod as any).default ?? flvMod;
       const HlsPlugin: any = (hlsMod as any).default ?? hlsMod;
       const { applyDanmuOverlayPreferences, createDanmuOverlay, syncDanmuEnabledState } = overlayMod as any;
@@ -1021,7 +1023,7 @@ export function MainPlayer({
         } catch {
           // ignore
         }
-        playerRef.current = null;
+        if (playerRef.current === player) playerRef.current = null;
         return;
       }
       playbackKindRef.current = isHlsPlayback ? "hls" : "flv";
@@ -1289,13 +1291,16 @@ export function MainPlayer({
 
   const reloadStream = useCallback(
     async (_trigger: "refresh" | "quality" | "line", overrides?: { quality?: string; line?: string | null }) => {
+      if (disposedRef.current) return;
+      // 先 bump 会话再排队：快速切房时旧房间的在途加载必须立刻作废（下一个检查点退出），
+      // 否则它会继续把旧房间挂载起来，排队的切房要等旧流整套加载完才轮到。
+      const sessionId = ++sessionSeqRef.current;
+      activeSessionIdRef.current = sessionId;
       if (reloadInFlightRef.current) {
         pendingReloadRef.current = { trigger: _trigger, overrides };
         return;
       }
       reloadInFlightRef.current = true;
-      const sessionId = ++sessionSeqRef.current;
-      activeSessionIdRef.current = sessionId;
 
       // Fresh room => fresh transient-failure budget; retries of the SAME room
       // keep escalating the backoff instead of restarting at 2.5s every time.
@@ -1374,6 +1379,7 @@ export function MainPlayer({
                 await startDanmaku(sessionId, danmuOverlayRef.current, platform, roomId);
               }
             } catch {
+              if (!isSessionActive(sessionId)) return;
               destroyPlayer();
               await mountPlayer(sessionId, streamUrl, streamType);
             }
@@ -1409,6 +1415,7 @@ export function MainPlayer({
                 await startDanmaku(sessionId, danmuOverlayRef.current, platform, danmakuBackendRoomId, danmakuFilterRoomId);
               }
             } catch {
+              if (!isSessionActive(sessionId)) return;
               destroyPlayer();
               await mountPlayer(sessionId, resp.streamUrl, resp.streamType, danmakuBackendRoomId, danmakuFilterRoomId);
             }
@@ -1445,6 +1452,7 @@ export function MainPlayer({
                 await startDanmaku(sessionId, danmuOverlayRef.current, platform, roomId);
               }
             } catch {
+              if (!isSessionActive(sessionId)) return;
               destroyPlayer();
               await mountPlayer(sessionId, streamUrl, streamType);
             }
@@ -1483,6 +1491,7 @@ export function MainPlayer({
                 await startDanmaku(sessionId, danmuOverlayRef.current, platform, roomId);
               }
             } catch {
+              if (!isSessionActive(sessionId)) return;
               destroyPlayer();
               await mountPlayer(sessionId, streamUrl, streamType);
             }
@@ -1534,7 +1543,9 @@ export function MainPlayer({
         const pending = pendingReloadRef.current;
         pendingReloadRef.current = null;
         if (pending) {
-          void reloadStream(pending.trigger, pending.overrides);
+          // 必须走 ref 拿最新闭包：排队的切房若用本次（旧房间）闭包重跑，
+          // 会反复加载旧房间，新房间永远轮不到（真机 8s timeout 实锤）。
+          void reloadStreamRef.current?.(pending.trigger, pending.overrides);
         }
         if (isSessionActive(sessionId) && !loadFailed) {
           reconnectAttemptRef.current = 0;
