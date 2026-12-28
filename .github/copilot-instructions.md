@@ -61,13 +61,15 @@ tauri.conf.json 的 beforeBuildCommand 走 npm，不受 pnpm 影响。
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 export ANDROID_HOME=$HOME/Library/Android/sdk
-export NDK_HOME=$HOME/Library/Android/sdk/ndk/27.0.11718014
+export NDK_HOME=$HOME/Library/Android/sdk/ndk/27.0.12077973
 export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/sysroot"
 ./node_modules/.bin/tauri android build --apk
 ```
 
-- 本机只装了 NDK `27.0.11718014`，别写别的版本号；缺 `BINDGEN_EXTRA_CLANG_ARGS` 会报 `stdio.h not found`。
+- NDK 用**本机实际装好的 27.x**（先 `ls ~/Library/Android/sdk/ndk` 核对；本机 2026-12-28 核实为 `27.0.12077973`，多机可能不同）；**28.x 会让 rquickjs-sys 的 bindgen 失败，别用**；缺 `BINDGEN_EXTRA_CLANG_ARGS` 会报 `stdio.h not found`。
 - **dmg 与 apk 必须串行**：同一个 cargo workspace 锁，并行会互相阻塞/失败。
+- **Gradle wrapper 下新发行包/新依赖必须走 Clash**：wrapper 的 JVM 不读 shell 的 proxy env，直连 services.gradle.org 必失败（2026-12-28 实测）；构建前 `export GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1087 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1087"`（走既有 Clash，禁直连）。
+- **Gradle 9 适配（2026-12-28 用户拍板改 BuildTask 适配，两处都已落）**：① tauri 模板 `gen/android/buildSrc/.../BuildTask.kt` 的 `project.exec { args(...) }` DSL 在 Gradle 9 已删除（报 `Unresolved reference 'args'`），改 `open class BuildTask @Inject constructor(private val execOperations: ExecOperations)` + `execOperations.exec { ... }`（javax.inject.Inject / org.gradle.process.ExecOperations）；② wrapper 钉 **9.5.1**（9.5 系实际发行版本号，无 `9.5` 裸名）：AGP 8.11 依赖 Gradle 9.6+ 已删除的 InternalProblems 内部 API，9.7.1 直接起不来（Gradle 官方报错指引 use Gradle 9.5），升 AGP 9.x 风险大不采；9.5.1 实测出包成功。**gen/android 是 ignored 生成目录，tauri 重新 init/升级 CLI 会覆盖这两处**——复发就照此重打，别回退到 Gradle 8。
 - 产物 `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk`
   —— **文件名不带版本号**，拷之前先看 mtime 确认是本轮新包。
 - 签名（本机用 debug key）：
@@ -145,8 +147,8 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 
 ## 任务完成后：自动提交 push + 出包（本仓库例外，2026-11-19 用户确认）
 
-全局规矩是「每次 commit 必须逐次确认」（2026-11-12 铁律）；**本仓库例外**：用户已常设授权，
-任务完成后**自动 commit + 自动 push，不再逐次询问**，并构建最新 dmg 与 apk。
+本仓库 2026-11-19 即获用户常设授权：任务完成后**自动 commit + 自动 push，不再逐次询问**，
+并构建最新 dmg 与 apk（全局规矩 2026-12-18 起也改为任务完成自动 commit+push，本仓库不再是例外，口径一致）。
 
 - 前提不变：改动本身要先经用户同意（未经同意不动代码）；只提交本轮范围内的改动。
 - 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app 并自动重启**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
