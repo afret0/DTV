@@ -1022,9 +1022,10 @@ fn ensure_pump(store: StreamUrlStore) {
                         #[allow(unused_assignments)]
                         let mut silent = false; // true = 静默超时断开（不是正常 EOF）
                         let mut starved = false; // true = 速率看门狗判的饿死（不是 8s 零字节）
+                        let mut silent_since = std::time::Instant::now();
                         loop {
                             let chunk = match tokio::time::timeout(
-                                silence_timeout,
+                                silence_timeout.min(Duration::from_millis(500)),
                                 stream.next_chunk(),
                             )
                             .await
@@ -1035,10 +1036,18 @@ fn ensure_pump(store: StreamUrlStore) {
                                     break;
                                 }
                                 Err(_) => {
-                                    silent = true;
-                                    break;
+                                    if store.generation.load(Ordering::SeqCst) != gen_at_connect {
+                                        crate::tl!("proxy", "[proxy] source changed while upstream silent -> switch upstream");
+                                        break 'segments;
+                                    }
+                                    if silent_since.elapsed() >= silence_timeout {
+                                        silent = true;
+                                        break;
+                                    }
+                                    continue;
                                 }
                             };
+                            silent_since = std::time::Instant::now();
                             // 延迟发布只服务于续流段（保证中继先看到 K）。首段必须
                             // 立即发布：开播/切房的头几个字节每慢 1ms 都是用户可感的
                             // 「点一下要等半天」，而首段不存在切换对齐问题。
@@ -3454,6 +3463,88 @@ mod tests {
         let elapsed = bumped_at.expect("huya silence must bump gen within 6.5s (old 8s watchdog fails here)");
         assert!(elapsed >= Duration::from_millis(2500), "must not fire before ~3s of silence: {:?}", elapsed);
         assert!(elapsed < Duration::from_millis(6500), "must fire well before the old 8s threshold: {:?}", elapsed);
+    }
+
+    /// 切房（commit_new_source）落在上游静默窗口内时，pump 必须在亚秒级醒来
+    /// 换源，而不是睡满整个静默看门狗超时（8s）才响应。无 500ms 轮询时本测试失败。
+    #[actix_web::test]
+    async fn source_switch_wakes_silent_pump_within_poll_window() {
+        std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
+        async fn cdn(silent: bool) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let _ = sock.write_all(head).await;
+                        let marker = if silent { 0xABu8 } else { 0xCDu8 };
+                        loop {
+                            let mut wire: Vec<u8> = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+                            wire.extend(std::iter::repeat(marker).take(16 * 1024));
+                            let framed = format!("{:x}\r\n", wire.len());
+                            let _ = sock.write_all(framed.as_bytes()).await;
+                            let _ = sock.write_all(&wire).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            if silent {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            port
+        }
+        let a_port = cdn(true).await;
+        let b_port = cdn(false).await;
+        let store = StreamUrlStore::default();
+        *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", a_port);
+        *store.platform.lock().unwrap() = Some("douyu".to_string());
+        let proxy_port = 39961u16;
+        spawn_test_server(store.clone(), proxy_port).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut body = client
+            .get(format!("http://127.0.0.1:{}/live.flv", proxy_port))
+            .send().await.unwrap()
+            .bytes_stream();
+        use futures_util::StreamExt;
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next()).await
+            .expect("first chunk within 5s").expect("stream open").expect("chunk ok");
+        assert!(first.len() > 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", b_port);
+        commit_new_source(&store);
+        let switched_at = std::time::Instant::now();
+        let mut eof_at = None;
+        while switched_at.elapsed() < Duration::from_millis(7000) {
+            match tokio::time::timeout(Duration::from_millis(200), body.next()).await {
+                Ok(None) => { eof_at = Some(switched_at.elapsed()); break; }
+                Ok(Some(_)) => {}
+                Err(_) => {}
+            }
+        }
+        let eof = eof_at.expect("silent pump must end old client response within 7s of switch (old 8s sleep fails)");
+        assert!(eof < Duration::from_millis(2500), "gen wake must be sub-second, took {:?}", eof);
+        let mut fresh = client
+            .get(format!("http://127.0.0.1:{}/live.flv", proxy_port))
+            .send().await.unwrap()
+            .bytes_stream();
+        let mut saw_b = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_millis(500), fresh.next()).await {
+                if chunk.iter().any(|&b| b == 0xCD) { saw_b = true; break; }
+            }
+        }
+        assert!(saw_b, "new source bytes must flow after switch");
     }
 
     /// 2026-12-11 真机：虎牙 ~180s 签名会话墙（tx/al/hs 三条线都在 lived

@@ -172,8 +172,22 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
   switchURL 失败时若无守卫，会把新会话刚挂好的播放器摧毁。
 - **mountPlayer 动态 import 后再查一次会话**；构造后发现被取代时销毁自己的 player，
   且只有 `playerRef.current === player` 才置 null（并发会话下别清掉新会话的引用）。
-- 旧房间取流 helper 的 `set_stream_url_cmd/start_proxy` 发生在会话检查点**之前**，
-  无法插守卫（在 platforms/ helper 里）；安全性靠时序：新会话自己的 stop+fetch+set
+- **reloadStream 不停代理（3.1.102 起，切房提速核心）**：切房只 `set_stream_url_cmd`
+  （bump gen），pump 原地换上游，客户端响应在新 gen 字节广播时才切断。
+  **别把 `stopAllProxies()` 加回 reload 路径**——旧版每次切房杀代理重绑端口，
+  真机 32 次切房 0 次复用、9 次「启动后未就绪重建」、最差一次 8s（DTV-live.log
+  2026-12-28 取证）。只有组件卸载 cleanup 才停代理。pump 的 chunk 读超时是
+  `silence_timeout.min(500ms)` 轮询：静默窗口内 gen 变更 ≤0.5s 醒来换源
+  （回归测试 `source_switch_wakes_silent_pump_within_poll_window`）；
+  `silent_since` 每收到 chunk 重置，虎牙 3s/其余 8s 静默判定语义不变。
+- **房间元信息并行取（3.1.102 起）**：douyu/bilibili 的
+  `fetch_douyu_room_info`/`fetch_bilibili_streamer_info` 是浮动 promise
+  （`void invoke().then()` + 会话守卫），与取流并行，别改回 await 串行瀑布。
+- **单一加载圈（3.1.102 起）**：中央 `isLoadingStream` 圈保持到首个守卫过的
+  `playing` 事件（或 catch 失败路径）才清除，**不在 finally 清**——finally 早于
+  新流真正出声，提前清会把加载态转嫁给 xgplayer loading 圈，用户看到圈接力。
+- 旧房间取流 helper 的 `set_stream_url_cmd` 发生在会话检查点**之前**，
+  无法插守卫（在 platforms/ helper 里）；安全性靠时序：新会话自己的 fetch+set
   总在旧 helper 的 set 之后覆盖它，挂载本身有会话守卫。改 helper 时序前先想清楚这点。
 - 回归验证配方：dev server + Playwright mock `get_stream_url_with_quality_cmd` 延迟
   1.5s，点房间 A 后 500ms 点房间 B，断言最后一次 fetch/set_stream_url_cmd 的 roomId
@@ -283,6 +297,8 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
   `strict_splice_locks_buffered_idr_when_relay_lags_released_marker`（无修复时失败）。
 - **前端 ended 捕获兜底覆盖 douyu**（main_player.tsx 看门狗 effect，与 huya 共享
   8s 冷却 + 6 次预算）：硬重同步/上游断开后即使插件吞 ended，捕获监听也能即刻重载。
+  **3.1.102 起该捕获的平台守卫也含 DOUYIN**（此前只有 HUYA/DOUYU，
+  抖音直连 CDN 断流 ended 后只能等冻结看门狗；浏览器回归实测抖音 ended 立即重载）。
 - **测试缝**（`flv_relay.rs`，生产恒 None/false）：`TEST_RELAY_URL` 把中继直连本地
   mock CDN 跳过签名链路；`test_relay_active()` 时首段预龄 278s 让预取立即开启。
   mock 要点：涓流保活躲 8s 静默看门狗、涓流 fps 间隔必须与中继一致（否则
@@ -387,6 +403,12 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
   还没有任何实测横屏时，对 dims=None 的候选加长重试（384KB/8s，并行），拿到 SPS 才覆盖；
   已实测到横屏就不重试（胜负已定）。回归测试 `starved_landscape_is_retried_before_demoting`
   （无重试时选竖屏失败、有重试选横屏通过）。
+- **选流结果 60s 缓存（3.1.102 起，切房提速）**：`ORIGIN_PICK_CACHE`（静态 Mutex map，
+  TTL 60s、上限 64 条、满了整表清空），key = 前 4 候选**剥掉 query** 后 `|` 拼接
+  （签名 query 每次都变，不能进 key）。命中只做一次轻量验活（64KB/1s，
+  magic_ok 且 ≥8KB 才续用），验活失败立即移除并全量重选——死源不能续命到 TTL 结束。
+  只缓存**验活排过序**的选择，全灭回退第一候选的不缓存。回归测试
+  `origin_pick_cache_reuses_and_self_heals`（缓存命中不得重探其它候选 + 死源自愈）。
 - SPS 解析按 H264 规范位序（high profile 扩展 / scaling list 跳过 / crop / 场编码），
   单测用真实 or4 SPS（1920x1080）与本地编码竖屏 SPS（1080x1920）钉死；
   注意 coded 尺寸含 padding，crop 必须减（or4 coded 1912x1068 → 显示 1920x1080 是容器口径，

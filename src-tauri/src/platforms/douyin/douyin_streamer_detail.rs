@@ -564,6 +564,7 @@ struct OriginProbe {
     url: String,
     magic_ok: bool,
     dims: Option<(u32, u32)>,
+    bytes: usize,
 }
 
 async fn probe_origin_candidate(
@@ -588,7 +589,8 @@ async fn probe_origin_candidate(
         Ok(Ok(buf)) => {
             let magic_ok = buf.len() >= 3 && &buf[0..3] == b"FLV";
             let dims = crate::platforms::douyin::flv_probe::flv_h264_dimensions(&buf);
-            OriginProbe { url, magic_ok, dims }
+            let bytes = buf.len();
+            OriginProbe { url, magic_ok, dims, bytes }
         }
         Ok(Err(err)) => {
             println!(
@@ -596,16 +598,33 @@ async fn probe_origin_candidate(
                 douyin_template_of(&url),
                 err
             );
-            OriginProbe { url, magic_ok: false, dims: None }
+            OriginProbe { url, magic_ok: false, dims: None, bytes: 0 }
         }
         Err(_) => {
             println!(
                 "[Douyin Stream Detail] origin probe timed out, template: {}",
                 douyin_template_of(&url)
             );
-            OriginProbe { url, magic_ok: false, dims: None }
+            OriginProbe { url, magic_ok: false, dims: None, bytes: 0 }
         }
     }
+}
+
+static ORIGIN_PICK_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (String, std::time::Instant)>>> =
+    std::sync::Mutex::new(None);
+const ORIGIN_PICK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const ORIGIN_PICK_CACHE_MAX: usize = 64;
+const ORIGIN_CACHE_VERIFY_BYTES: usize = 64 * 1024;
+const ORIGIN_CACHE_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const ORIGIN_CACHE_VERIFY_MIN_BYTES: usize = 8 * 1024;
+
+fn origin_pick_cache_key(candidates: &[String]) -> String {
+    candidates
+        .iter()
+        .take(4)
+        .map(|u| u.split('?').next().unwrap_or(u).to_string())
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// 页面元数据与模板名都不可信（现场：plain origin 是竖屏合成且饿死、
@@ -619,6 +638,39 @@ async fn pick_live_origin_flv(http_client: &HttpClient, candidates: Vec<String>)
     const ORIGIN_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
     if candidates.is_empty() {
         return None;
+    }
+    let cache_key = origin_pick_cache_key(&candidates);
+    let cached = ORIGIN_PICK_CACHE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&cache_key))
+        .filter(|(_, at)| at.elapsed() < ORIGIN_PICK_CACHE_TTL)
+        .map(|(url, _)| url.clone());
+    if let Some(cached_url) = cached {
+        let verify = probe_origin_candidate(
+            http_client,
+            cached_url.clone(),
+            ORIGIN_CACHE_VERIFY_BYTES,
+            ORIGIN_CACHE_VERIFY_TIMEOUT,
+        )
+        .await;
+        if verify.magic_ok && verify.bytes >= ORIGIN_CACHE_VERIFY_MIN_BYTES {
+            println!(
+                "[Douyin Stream Detail] origin pick cache hit, template: {}, bytes: {}",
+                douyin_template_of(&cached_url),
+                verify.bytes
+            );
+            return Some(cached_url);
+        }
+        println!(
+            "[Douyin Stream Detail] origin pick cache stale (magic: {}, bytes: {}) -> full re-pick",
+            verify.magic_ok,
+            verify.bytes
+        );
+        if let Some(m) = ORIGIN_PICK_CACHE.lock().unwrap().as_mut() {
+            m.remove(&cache_key);
+        }
     }
     let mut probes: Vec<OriginProbe> = futures_util::future::join_all(
         candidates
@@ -690,6 +742,13 @@ async fn pick_live_origin_flv(http_client: &HttpClient, candidates: Vec<String>)
             douyin_template_of(&best.url),
             tier(&best.url)
         );
+        let mut guard = ORIGIN_PICK_CACHE.lock().unwrap();
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        map.retain(|_, (_, at)| at.elapsed() < ORIGIN_PICK_CACHE_TTL);
+        if map.len() >= ORIGIN_PICK_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(cache_key, (best.url.clone(), std::time::Instant::now()));
         return Some(best.url.clone());
     }
     println!(
@@ -937,6 +996,70 @@ mod douyin_page_extract_tests {
             "must skip the 302 template, got {}",
             picked
         );
+    }
+
+    /// 60s 内同候选复进房间：命中缓存只做一次轻量验活，不再全量并行探测；
+    /// 缓存的源死掉后验活失败必须回落全量重选，不能把死源续命到 TTL 结束。
+    #[tokio::test]
+    async fn origin_pick_cache_reuses_and_self_heals() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AO};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits = Arc::new(AtomicUsize::new(0));
+        let a_dead = Arc::new(AtomicBool::new(false));
+        {
+            let (a_hits, b_hits, a_dead) = (a_hits.clone(), b_hits.clone(), a_dead.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let (a_hits, b_hits, a_dead) = (a_hits.clone(), b_hits.clone(), a_dead.clone());
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let is_a = req.contains("/a/");
+                        if is_a { a_hits.fetch_add(1, AO::SeqCst); } else { b_hits.fetch_add(1, AO::SeqCst); }
+                        if is_a && a_dead.load(AO::SeqCst) {
+                            let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n").await;
+                            return;
+                        }
+                        let mut body = Vec::new();
+                        body.extend_from_slice(b"FLV");
+                        body.extend_from_slice(&[1u8, 0, 0, 0, 9]);
+                        body.resize(64 * 1024, 0);
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    });
+                }
+            });
+        }
+        let client = HttpClient::new_direct_connection().expect("client");
+        let candidates = |sig: &str| vec![
+            format!("http://127.0.0.1:{}/a/stream-77_Thirdgame0T010uhd.flv?auth={}", port, sig),
+            format!("http://127.0.0.1:{}/b/stream-77_md.flv?auth={}", port, sig),
+        ];
+        let first = pick_live_origin_flv(&client, candidates("s1")).await.expect("first pick");
+        assert!(first.contains("/a/"), "first pick must probe and take /a/, got {}", first);
+        let b_after_first = b_hits.load(AO::SeqCst);
+        assert!(b_after_first >= 1, "first pick must probe /b/ too");
+        let a_before_second = a_hits.load(AO::SeqCst);
+
+        let second = pick_live_origin_flv(&client, candidates("s2")).await.expect("cached pick");
+        assert!(second.contains("/a/"), "cache must return the same source, got {}", second);
+        assert_eq!(b_hits.load(AO::SeqCst), b_after_first, "cache hit must not re-probe /b/");
+        assert_eq!(a_hits.load(AO::SeqCst), a_before_second + 1, "cache hit must verify /a/ exactly once");
+
+        a_dead.store(true, AO::SeqCst);
+        let third = pick_live_origin_flv(&client, candidates("s3")).await.expect("healed pick");
+        assert!(third.contains("/b/"), "dead cached source must fall back to full re-pick, got {}", third);
     }
 
     /// 页面把竖屏合成源排在第一（且只发 FLV 头就饿死）、横屏 or4 排第二时，

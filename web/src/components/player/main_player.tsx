@@ -736,26 +736,12 @@ export function MainPlayer({
 
   const stopAllDanmakuBackends = useCallback(async () => {
     // Business rule: only one room at a time. Stopping all backends is the safest way to avoid cross-platform leaks.
-    try {
-      await invoke("stop_danmaku_listener", { roomId: "" });
-    } catch {
-      // ignore
-    }
-    try {
-      await invoke("stop_douyin_danmu_listener");
-    } catch {
-      // ignore
-    }
-    try {
-      await invoke("stop_huya_danmaku_listener", { roomId: "" });
-    } catch {
-      // ignore
-    }
-    try {
-      await invoke("stop_bilibili_danmaku_listener");
-    } catch {
-      // ignore
-    }
+    await Promise.all([
+      invoke("stop_danmaku_listener", { roomId: "" }).catch(() => {}),
+      invoke("stop_douyin_danmu_listener").catch(() => {}),
+      invoke("stop_huya_danmaku_listener", { roomId: "" }).catch(() => {}),
+      invoke("stop_bilibili_danmaku_listener").catch(() => {})
+    ]);
   }, []);
 
   const stopAllProxies = useCallback(async () => {
@@ -1053,6 +1039,9 @@ export function MainPlayer({
           const { platform: p, roomId: r } = streamLabelRef.current;
           invoke("frontend_log", { msg: `player PLAYING [${p}/${r}] kind=${playbackKindRef.current}` }).catch(() => {});
           endRoomSwitch(roomSwitchKey(String(p), String(r)), "playing");
+          if (!disposedRef.current && playerRef.current === player) {
+            setIsLoadingStream(false);
+          }
         });
         player.on?.("error", (err: any) => {
           // MediaError 的属性是 getter，JSON.stringify 会得到 {}；显式取 code/message。
@@ -1334,7 +1323,6 @@ export function MainPlayer({
       const effectiveLine = typeof overrides?.line !== "undefined" ? overrides.line : currentLine;
 
       await stopAllDanmakuBackends();
-      await stopAllProxies();
       if (!isSessionActive(sessionId)) return;
 
       try {
@@ -1346,14 +1334,14 @@ export function MainPlayer({
       try {
         if (platform === Platform.DOUYU) {
           const resolvedLine = resolveCurrentLineFor(lineOptions, effectiveLine);
-          try {
-            const info = await invoke<any>("fetch_douyu_room_info", { roomId });
-            setPlayerTitle(info?.room_name ?? null);
-            setPlayerAnchorName(info?.nickname ?? null);
-            setPlayerAvatar(info?.avatar_url ?? null);
-          } catch {
-            // ignore meta fetch failures
-          }
+          void invoke<any>("fetch_douyu_room_info", { roomId })
+            .then((info) => {
+              if (!isSessionActive(sessionId)) return;
+              setPlayerTitle(info?.room_name ?? null);
+              setPlayerAnchorName(info?.nickname ?? null);
+              setPlayerAvatar(info?.avatar_url ?? null);
+            })
+            .catch(() => {});
           const { streamUrl, streamType } = await getDouyuStreamConfig(roomId, effectiveQuality, resolvedLine);
           if (!isSessionActive(sessionId)) return;
           setPlayerIsLive(true);
@@ -1462,15 +1450,14 @@ export function MainPlayer({
           }
         } else if (platform === Platform.BILIBILI) {
           const cookie = typeof localStorage !== "undefined" ? localStorage.getItem("bilibili_cookie") : null;
-          try {
-            const payload = { platform, args: { room_id_str: roomId } };
-            const info = await invoke<any>("fetch_bilibili_streamer_info", { payload, cookie: cookie || null });
-            setPlayerTitle(info?.title ?? null);
-            setPlayerAnchorName(info?.anchor_name ?? null);
-            setPlayerAvatar(info?.avatar ?? null);
-          } catch {
-            // ignore meta fetch failures
-          }
+          void invoke<any>("fetch_bilibili_streamer_info", { payload: { platform, args: { room_id_str: roomId } }, cookie: cookie || null })
+            .then((info) => {
+              if (!isSessionActive(sessionId)) return;
+              setPlayerTitle(info?.title ?? null);
+              setPlayerAnchorName(info?.anchor_name ?? null);
+              setPlayerAvatar(info?.avatar ?? null);
+            })
+            .catch(() => {});
           const { streamUrl, streamType } = await getBilibiliStreamConfig(roomId, effectiveQuality, cookie || undefined);
           if (!isSessionActive(sessionId)) return;
           setPlayerIsLive(true);
@@ -1503,6 +1490,7 @@ export function MainPlayer({
       } catch (e: any) {
         if (!isSessionActive(sessionId)) return;
         loadFailed = true;
+        setIsLoadingStream(false);
         try { await invoke("frontend_log", { msg: `reloadStream failed [${platform}/${roomId}]: ${e?.message ?? e}` }); } catch {}
         // When the target room fails to load (e.g. offline), keep UI consistent by clearing any previous playback surface.
         destroyPlayer();
@@ -1536,9 +1524,6 @@ export function MainPlayer({
           }
         }
       } finally {
-        if (isSessionActive(sessionId)) {
-          setIsLoadingStream(false);
-        }
         reloadInFlightRef.current = false;
         const pending = pendingReloadRef.current;
         pendingReloadRef.current = null;
@@ -1553,7 +1538,7 @@ export function MainPlayer({
         }
       }
     },
-    [currentLine, currentQuality, destroyPlayer, endRoomSwitch, isSessionActive, lineOptions, mountPlayer, platform, roomId, stopAllDanmakuBackends, stopAllProxies]
+    [currentLine, currentQuality, destroyPlayer, endRoomSwitch, isSessionActive, lineOptions, mountPlayer, platform, roomId, stopAllDanmakuBackends]
   );
 
   useEffect(() => {
@@ -1617,7 +1602,7 @@ export function MainPlayer({
     const isPlayerVideo = (t: EventTarget | null): t is HTMLVideoElement =>
       t instanceof HTMLVideoElement && !!t.closest(".xgplayer");
     const onEndedCapture = (ev: Event) => {
-      if (platform !== Platform.HUYA && platform !== Platform.DOUYU) return;
+      if (platform !== Platform.HUYA && platform !== Platform.DOUYU && platform !== Platform.DOUYIN) return;
       if (!isPlayerVideo(ev.target)) return;
       if (playerIsLiveRef.current === false) return;
       if (Date.now() - lastReplayReloadAt <= 8000 || replayReloads >= 6) return;
