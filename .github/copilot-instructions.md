@@ -329,12 +329,15 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 - **3.1.88 起右键菜单也能移动**（用户嫌拖动不直观）：全部主播行 `onContextMenu` →
   `streamerMenu`（样式/交互照抄 folderMenu），菜单项 = 其它文件夹名 + 「移回主列表」
   （仅文件夹内主播显示；文案沿用删除文件夹提示的「主列表」）。
-- 既有层级坑（folderMenu 同样，未修）：菜单 backdrop 在 sidebar 的 stacking context
-  内（z1001/1002 只在该上下文内有效），播放器 overlay（portal，z500）会盖住右半屏，
-  开着播放器时点右侧点不到遮罩；sidebar 区域内点击正常关闭。
-- 已知既有坑（未修，动这块时留意）：`resetDragUi` / `cancelPendingDrag` 是
-  `useCallback([])`，捕获的是首次渲染的 handler 引用，`removeEventListener`
-  基本移不掉后来加的监听器（泄漏累积；多次拖拽实测功能仍正确，因 handler 都读 ref）。
+- **菜单必须走 portal（3.1.101 起）**：folderMenu/streamerMenu 与弹窗一样
+  `createPortal(portalTarget=document.body)`。此前留在 sidebar 内，sidebarShell 的
+  z100  stacking context 把 z1001/1002 困住，播放器 overlay（portal，z500）盖住右半屏
+  点不到遮罩。别把菜单挪回组件树内渲染。
+- **拖拽监听器按「注册时存 ref、清理时移 ref」管理（3.1.101 起）**：handler 是每次渲染
+  新建的函数声明，`useCallback([])` 的 reset/cancel 若直接引用 handler 名，捕获的是
+  首渲染引用、移不掉后来注册的监听（3.1.87–3.1.100 的泄漏根因）。现在
+  `dragListenersRef`/`prepListenersRef` 存实际注册的函数，reset/cancel/卸载全按
+  ref 移除。新加拖拽类 document 监听照此写，别改回直接引用 handler 名。
 
 ## 双主题 UI token（3.1.89 起，改样式前先读）
 

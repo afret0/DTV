@@ -393,6 +393,9 @@ export function FollowsList() {
     payload: null | { type: "folder" | "streamer"; index: number; streamerKey?: string; fromFolder?: boolean; sourceFolderId?: string | null };
   }>({ active: false, timer: null, startX: 0, startY: 0, payload: null });
 
+  const dragListenersRef = useRef<{ move: ((e: MouseEvent) => void) | null; up: ((e: MouseEvent) => void) | null }>({ move: null, up: null });
+  const prepListenersRef = useRef<{ move: ((e: MouseEvent) => void) | null; up: ((e: MouseEvent) => void) | null }>({ move: null, up: null });
+
   const [dragUi, setDragUi] = useState<{ isDragging: boolean; dragOverFolderId: string | null; draggedItemType: "folder" | "streamer" | null }>({ isDragging: false, dragOverFolderId: null, draggedItemType: null });
   const didDragRef = useRef(false);
 
@@ -410,8 +413,10 @@ export function FollowsList() {
     };
     setDragUi({ isDragging: false, dragOverFolderId: null, draggedItemType: null });
     document.body.style.userSelect = "";
-    document.removeEventListener("mousemove", handleDragMove as any);
-    document.removeEventListener("mouseup", handleDragUp as any);
+    const l = dragListenersRef.current;
+    if (l.move) document.removeEventListener("mousemove", l.move);
+    if (l.up) document.removeEventListener("mouseup", l.up);
+    dragListenersRef.current = { move: null, up: null };
   }, []);
 
   const cancelPendingDrag = useCallback(() => {
@@ -419,11 +424,12 @@ export function FollowsList() {
     if (!p.active) return;
     if (p.timer !== null) window.clearTimeout(p.timer);
     pendingDragRef.current = { active: false, timer: null, startX: 0, startY: 0, payload: null };
-    document.removeEventListener("mousemove", handlePrepMove as any);
-    document.removeEventListener("mouseup", handlePrepUp as any);
+    const l = prepListenersRef.current;
+    if (l.move) document.removeEventListener("mousemove", l.move);
+    if (l.up) document.removeEventListener("mouseup", l.up);
+    prepListenersRef.current = { move: null, up: null };
   }, []);
 
-  // handlers need hoisting for reset/cancel above
   function beginDrag(payload: { type: "folder" | "streamer"; index: number; streamerKey?: string; fromFolder?: boolean; sourceFolderId?: string | null }, startX: number, startY: number) {
     cancelPendingDrag();
     if (dragRef.current.isDragging) {
@@ -444,8 +450,9 @@ export function FollowsList() {
 
     document.body.style.userSelect = "none";
     setDragUi({ isDragging: true, dragOverFolderId: null, draggedItemType: payload.type });
-    document.addEventListener("mousemove", handleDragMove as any);
-    document.addEventListener("mouseup", handleDragUp as any);
+    dragListenersRef.current = { move: handleDragMove, up: handleDragUp };
+    document.addEventListener("mousemove", handleDragMove);
+    document.addEventListener("mouseup", handleDragUp);
   }
 
   function handlePrepMove(e: MouseEvent) {
@@ -479,8 +486,9 @@ export function FollowsList() {
         didDragRef.current = true;
       }, DRAG_PREP_DELAY_MS);
 
-      document.addEventListener("mousemove", handlePrepMove as any);
-      document.addEventListener("mouseup", handlePrepUp as any);
+      prepListenersRef.current = { move: handlePrepMove, up: handlePrepUp };
+      document.addEventListener("mousemove", handlePrepMove);
+      document.addEventListener("mouseup", handlePrepUp);
     },
     [cancelPendingDrag, folderMenu.open, streamerMenu.open, folderNameModal.open, resetDragUi, follow]
   );
@@ -651,6 +659,16 @@ export function FollowsList() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [follow, resetDragUi]);
+
+  useEffect(() => () => {
+    const dragListeners = dragListenersRef.current;
+    const prepListeners = prepListenersRef.current;
+    if (dragListeners.move) document.removeEventListener("mousemove", dragListeners.move);
+    if (dragListeners.up) document.removeEventListener("mouseup", dragListeners.up);
+    if (prepListeners.move) document.removeEventListener("mousemove", prepListeners.move);
+    if (prepListeners.up) document.removeEventListener("mouseup", prepListeners.up);
+    document.body.style.userSelect = "";
+  }, []);
 
   const renderStreamerRow = (
     s: FollowedStreamer,
@@ -1065,99 +1083,109 @@ export function FollowsList() {
           )
         : null}
 
-      <AnimatePresence>
-        {folderMenu.open ? (
-          <m.div
-            className={styles.menuBackdrop}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onMouseDown={() => setFolderMenu((m) => ({ ...m, open: false }))}
-          >
-            <m.div
-              className={styles.contextMenu}
-              style={{ left: folderMenu.x, top: folderMenu.y }}
-              initial={{ opacity: 0, scale: 0.98, y: 4 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.98, y: 4 }}
-              transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                className={styles.menuItem}
-                onClick={() => {
-                  if (folderMenu.folderId) openRenameFolderModal(folderMenu.folderId);
-                  setFolderMenu((m) => ({ ...m, open: false }));
-                }}
-              >
-                重命名
-              </button>
-              <button
-                type="button"
-                className={`${styles.menuItem} ${styles.menuDanger}`}
-                onClick={() => {
-                  setFolderDeleteConfirm({ open: true, folderId: folderMenu.folderId });
-                  setFolderMenu((m) => ({ ...m, open: false }));
-                }}
-              >
-                删除
-              </button>
-            </m.div>
-          </m.div>
-        ) : null}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {streamerMenu.open ? (
-          <m.div
-            className={styles.menuBackdrop}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onMouseDown={() => setStreamerMenu((m) => ({ ...m, open: false }))}
-          >
-            <m.div
-              className={styles.contextMenu}
-              style={{ left: streamerMenu.x, top: streamerMenu.y }}
-              initial={{ opacity: 0, scale: 0.98, y: 4 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.98, y: 4 }}
-              transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              {follow.folders
-                .filter((f) => f.id !== streamerMenu.sourceFolderId)
-                .map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    className={styles.menuItem}
-                    title={f.name}
-                    onClick={() => {
-                      if (streamerMenu.streamerKey) follow.moveStreamerToFolder(streamerMenu.streamerKey, f.id);
-                      setStreamerMenu((m) => ({ ...m, open: false }));
-                    }}
-                  >
-                    {f.name}
-                  </button>
-                ))}
-              {streamerMenu.sourceFolderId ? (
-                <button
-                  type="button"
-                  className={styles.menuItem}
-                  onClick={() => {
-                    if (streamerMenu.streamerKey && streamerMenu.sourceFolderId) follow.removeStreamerFromFolderByKey(streamerMenu.streamerKey, streamerMenu.sourceFolderId);
-                    setStreamerMenu((m) => ({ ...m, open: false }));
-                  }}
+      {portalTarget
+        ? createPortal(
+            <AnimatePresence>
+              {folderMenu.open ? (
+                <m.div
+                  className={styles.menuBackdrop}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onMouseDown={() => setFolderMenu((m) => ({ ...m, open: false }))}
                 >
-                  移回主列表
-                </button>
+                  <m.div
+                    className={styles.contextMenu}
+                    style={{ left: folderMenu.x, top: folderMenu.y }}
+                    initial={{ opacity: 0, scale: 0.98, y: 4 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.98, y: 4 }}
+                    transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className={styles.menuItem}
+                      onClick={() => {
+                        if (folderMenu.folderId) openRenameFolderModal(folderMenu.folderId);
+                        setFolderMenu((m) => ({ ...m, open: false }));
+                      }}
+                    >
+                      重命名
+                    </button>
+                    <button
+                      type="button"
+                      className={`${styles.menuItem} ${styles.menuDanger}`}
+                      onClick={() => {
+                        setFolderDeleteConfirm({ open: true, folderId: folderMenu.folderId });
+                        setFolderMenu((m) => ({ ...m, open: false }));
+                      }}
+                    >
+                      删除
+                    </button>
+                  </m.div>
+                </m.div>
               ) : null}
-            </m.div>
-          </m.div>
-        ) : null}
-      </AnimatePresence>
+            </AnimatePresence>,
+            portalTarget
+          )
+        : null}
+
+      {portalTarget
+        ? createPortal(
+            <AnimatePresence>
+              {streamerMenu.open ? (
+                <m.div
+                  className={styles.menuBackdrop}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onMouseDown={() => setStreamerMenu((m) => ({ ...m, open: false }))}
+                >
+                  <m.div
+                    className={styles.contextMenu}
+                    style={{ left: streamerMenu.x, top: streamerMenu.y }}
+                    initial={{ opacity: 0, scale: 0.98, y: 4 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.98, y: 4 }}
+                    transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    {follow.folders
+                      .filter((f) => f.id !== streamerMenu.sourceFolderId)
+                      .map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={styles.menuItem}
+                          title={f.name}
+                          onClick={() => {
+                            if (streamerMenu.streamerKey) follow.moveStreamerToFolder(streamerMenu.streamerKey, f.id);
+                            setStreamerMenu((m) => ({ ...m, open: false }));
+                          }}
+                        >
+                          {f.name}
+                        </button>
+                      ))}
+                    {streamerMenu.sourceFolderId ? (
+                      <button
+                        type="button"
+                        className={styles.menuItem}
+                        onClick={() => {
+                          if (streamerMenu.streamerKey && streamerMenu.sourceFolderId) follow.removeStreamerFromFolderByKey(streamerMenu.streamerKey, streamerMenu.sourceFolderId);
+                          setStreamerMenu((m) => ({ ...m, open: false }));
+                        }}
+                      >
+                        移回主列表
+                      </button>
+                    ) : null}
+                  </m.div>
+                </m.div>
+              ) : null}
+            </AnimatePresence>,
+            portalTarget
+          )
+        : null}
 
       {portalTarget
         ? createPortal(
