@@ -2236,6 +2236,13 @@ impl futures_util::Stream for ClientStream {
                 std::task::Poll::Ready(Some(Ok((gen, offset, bytes)))) => {
                     match self.expect_gen {
                         None => self.expect_gen = Some(gen),
+                        Some(g) if gen < g => {
+                            crate::tl!("proxy",
+                                "[proxy] client skipping stale gen {} broadcast (waiting for gen {} header)",
+                                gen, g
+                            );
+                            continue;
+                        }
                         Some(g) if g != gen => {
                             // Source switched mid-stream: end this response so the
                             // client reconnects cleanly to the new stream.
@@ -2324,6 +2331,15 @@ async fn flv_proxy_handler(
     let p = pump_for(&store);
     let n = CLIENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let current_gen = store.generation.load(Ordering::SeqCst);
+    HttpResponse::Ok()
+        .content_type("video/x-flv")
+        .insert_header(("Connection", "keep-alive"))
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("Accept-Ranges", "bytes"))
+        .streaming(attach_client(&p, current_gen, n))
+}
+
+fn attach_client(p: &Arc<SharedPump>, current_gen: u64, n: usize) -> ClientStream {
     // Subscribe BEFORE reading the primer so no byte can slip through the gap:
     // chunks that the primer already covers are skipped by offset below.
     let rx = p.tx.subscribe();
@@ -2355,18 +2371,13 @@ async fn flv_proxy_handler(
     // 只有拿到了 primer 的客户端才从 primer_offset 开始要求连续；
     // 全新加入的客户端从当前直播位置起读，第一条消息不算空洞。
     let resume_offset = if primer.is_some() { Some(primer_offset) } else { None };
-    HttpResponse::Ok()
-        .content_type("video/x-flv")
-        .insert_header(("Connection", "keep-alive"))
-        .insert_header(("Cache-Control", "no-store"))
-        .insert_header(("Accept-Ranges", "bytes"))
-        .streaming(ClientStream {
-            inner: tokio_stream::wrappers::BroadcastStream::new(rx),
-            primer,
-            primer_offset,
-            expect_gen: None,
-            next_offset: resume_offset,
-        })
+    ClientStream {
+        inner: tokio_stream::wrappers::BroadcastStream::new(rx),
+        primer,
+        primer_offset,
+        expect_gen: Some(current_gen),
+        next_offset: resume_offset,
+    }
 }
 
 #[derive(Deserialize)]
@@ -3201,6 +3212,48 @@ mod tests {
         assert!(!body_b.contains(&0x41), "room A payload leaked into room B stream");
         assert!(body_b.contains(&0x42), "room B payload missing");
         println!("room switch clean: B starts with FLV, no A payload leaked");
+    }
+
+    #[actix_web::test]
+    async fn room_switch_join_before_pump_notices_never_gets_stale_bytes() {
+        std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
+        let p = SharedPump {
+            tx: broadcast::channel(16).0,
+            primer: StdMutex::new(Primer::default()),
+            header_sent: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            task_running: AtomicBool::new(false),
+            init: std::sync::Mutex::new((Vec::new(), false)),
+            vseq: std::sync::Mutex::new(None),
+            aseq: std::sync::Mutex::new(None),
+            vseq_id: std::sync::Mutex::new(None),
+            video_delta: std::sync::Mutex::new((0, 0)),
+            starvation_streak: std::sync::atomic::AtomicU32::new(0),
+            force_renew: AtomicBool::new(false),
+            task_spawns: AtomicUsize::new(0),
+            session_healthy: AtomicBool::new(false),
+            broadcast_started: AtomicBool::new(false),
+            id: 9_999,
+        };
+        let p = Arc::new(p);
+
+        p.primer.lock().unwrap().reset(26);
+
+        let mut stale_join = attach_client(&p, 26, 1);
+        let _ = p.tx.send((25, 0, bytes::Bytes::from_static(b"old-room-mid-gop")));
+        let _ = p.tx.send((26, 100, bytes::Bytes::from_static(b"FLV-new-room")));
+        let got = tokio::time::timeout(Duration::from_millis(500), stale_join.next()).await.unwrap();
+        assert_eq!(got.unwrap().unwrap(), bytes::Bytes::from_static(b"FLV-new-room"),
+            "stale-generation bytes must be skipped and the awaited gen's header delivered on the same response");
+        drop(stale_join);
+
+        let mut live_join = attach_client(&p, 26, 2);
+        let _ = p.tx.send((26, 100, bytes::Bytes::from_static(b"FLV-new-room")));
+        let got = tokio::time::timeout(Duration::from_millis(500), live_join.next()).await.unwrap();
+        assert_eq!(got.unwrap().unwrap(), bytes::Bytes::from_static(b"FLV-new-room"));
+        let _ = p.tx.send((27, 200, bytes::Bytes::from_static(b"next-room")));
+        let ended = tokio::time::timeout(Duration::from_millis(500), live_join.next()).await.unwrap();
+        assert!(ended.is_none(), "gen bump must end responses latched to the previous gen");
     }
 
     /// Mock CDN with tagged payload bytes.

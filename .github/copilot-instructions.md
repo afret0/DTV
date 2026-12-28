@@ -186,6 +186,29 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 - **单一加载圈（3.1.102 起）**：中央 `isLoadingStream` 圈保持到首个守卫过的
   `playing` 事件（或 catch 失败路径）才清除，**不在 finally 清**——finally 早于
   新流真正出声，提前清会把加载态转嫁给 xgplayer loading 圈，用户看到圈接力。
+  3.1.103 补充：非解码错误重试预算耗尽时也要清圈并放出内置报错（用户拍板），
+  否则永久转圈叠着报错。
+- **代理客户端 gen 必须锁请求时的 generation（3.1.103 起）**：`attach_client`
+  给 `ClientStream.expect_gen = Some(current_gen)`，收到 **gen < expect 的广播
+  一律跳过继续等**（换房 gen bump 后 pump 还会把旧上游尾巴广播 ≤0.5s，chunk
+  轮询窗口），等新 gen 的 FLV 头在同一条响应里到达；gen > expect 才断响应重连。
+  **两种错误写法都真机翻过车（2026-12-29）**：① expect_gen=None（首条消息定
+  gen）→ 旧房间无 FLV 头的 GOP 中段被当新流 → 3100 Invalid flv file →
+  xgplayer 对一切非 decoder/network 错误都显示「不支持的音频/视频格式」
+  （内置 error 插件兜底文案，不代表真格式问题）→ 2s 重试每轮撞同一竞态
+  （00:31-00:34 连续 ~15 轮）；② 见到旧 gen 立刻断响应 → 0 字节 body 被
+  xgplayer-flv 当正常完流，**不报错**停在 waiting，只能等 15s 冻结看门狗
+  （00:54:17 douyu→huya 实测 8s timeout + 15s 才出画面）。回归测试
+  `room_switch_join_before_pump_notices_never_gets_stale_bytes`（①②都失败）。
+  旧测试 `room_switch_never_mixes_streams` 等 2.5s 再连，测不到这个窗口。
+- **重试期间隐藏内置报错层（3.1.103 起，用户拍板）**：mountPlayer 的 error
+  监听在所有会安排重试的分支给容器加 `dtv-hide-player-error` 类（player.css
+  把 `.xgplayer-error` display:none），`playing` / 预算耗尽时移除。xgplayer 的
+  报错 UI 靠 player root 的 `xgplayer-is-error` 状态类显隐，别去改它的内部状态。
+  UI 回归配方：Playwright route 把 `start_proxy` 返回的本地 URL 喂垃圾字节触发
+  真实 3100；后续错误用 `Object.defineProperty(video,'error',{value:{code:4}})`
+  + dispatchEvent('error') 合成（5104/media，避开解码分支与挂起的 fetch）；
+  `dispatchEvent(new Event('playing'))` 可驱动 playing 守卫（会话 files/ui_retry_test.py）。
 - 旧房间取流 helper 的 `set_stream_url_cmd` 发生在会话检查点**之前**，
   无法插守卫（在 platforms/ helper 里）；安全性靠时序：新会话自己的 fetch+set
   总在旧 helper 的 set 之后覆盖它，挂载本身有会话守卫。改 helper 时序前先想清楚这点。

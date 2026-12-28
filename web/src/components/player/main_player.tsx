@@ -1034,6 +1034,10 @@ export function MainPlayer({
         // ignore
       }
 
+      const setBuiltinPlayerErrorVisible = (visible: boolean) => {
+        playerContainerRef.current?.classList.toggle("dtv-hide-player-error", !visible);
+      };
+
       try {
         player.on?.("playing", () => {
           const { platform: p, roomId: r } = streamLabelRef.current;
@@ -1041,6 +1045,7 @@ export function MainPlayer({
           endRoomSwitch(roomSwitchKey(String(p), String(r)), "playing");
           if (!disposedRef.current && playerRef.current === player) {
             setIsLoadingStream(false);
+            setBuiltinPlayerErrorVisible(true);
           }
         });
         player.on?.("error", (err: any) => {
@@ -1060,6 +1065,7 @@ export function MainPlayer({
             (currentQualityRef.current === "原画" || currentQualityRef.current.startsWith("原画"))
           ) {
             codecFallbackDoneRef.current = true;
+            setBuiltinPlayerErrorVisible(false);
             invoke("frontend_log", { msg: `codec fallback: ${currentQualityRef.current} -> 高清 (MediaSource rejected codec)` }).catch(() => {});
             setCurrentQuality("高清");
             if (autoReconnectTimerRef.current) clearTimeout(autoReconnectTimerRef.current);
@@ -1073,8 +1079,12 @@ export function MainPlayer({
           // 不受 MAX_AUTO_RECONNECT 预算限制。
           const isDecodeError = err?.errorCode === 5103 || me?.code === 3;
           if (isDecodeError) {
-            if (Date.now() - lastDecodeReloadAt < 8000) return;
+            if (Date.now() - lastDecodeReloadAt < 8000) {
+              setBuiltinPlayerErrorVisible(false);
+              return;
+            }
             lastDecodeReloadAt = Date.now();
+            setBuiltinPlayerErrorVisible(false);
             invoke("frontend_log", { msg: `player decode error -> forced reload [${p}/${r}]` }).catch(() => {});
             if (autoReconnectTimerRef.current) clearTimeout(autoReconnectTimerRef.current);
             autoReconnectTimerRef.current = setTimeout(() => {
@@ -1083,8 +1093,14 @@ export function MainPlayer({
             }, 200);
             return;
           }
-          if (reconnectAttemptRef.current >= MAX_AUTO_RECONNECT) return;
+          if (reconnectAttemptRef.current >= MAX_AUTO_RECONNECT) {
+            invoke("frontend_log", { msg: `player error retries exhausted [${p}/${r}] -> stop loading, show builtin error` }).catch(() => {});
+            setBuiltinPlayerErrorVisible(true);
+            setIsLoadingStream(false);
+            return;
+          }
           reconnectAttemptRef.current++;
+          setBuiltinPlayerErrorVisible(false);
           console.log(`[Player] Stream error detected, auto-reconnecting (attempt ${reconnectAttemptRef.current}/${MAX_AUTO_RECONNECT})`);
           if (autoReconnectTimerRef.current) {
             clearTimeout(autoReconnectTimerRef.current);

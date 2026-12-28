@@ -2043,6 +2043,10 @@ html.web-fs-active .danmu-panel {
   pointer-events: none;
 }
 
+.video-player.dtv-hide-player-error .xgplayer-error {
+  display: none !important;
+}
+
 @keyframes spinner-spin {
   0% {
     transform: rotate(0deg);
