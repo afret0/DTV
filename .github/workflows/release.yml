@@ -110,8 +110,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-        if: steps.signing.outputs.configured == 'true'
       - name: Cache NDK
         if: steps.signing.outputs.configured == 'true'
         id: ndk-cache
@@ -122,8 +120,9 @@ jobs:
       - name: Install NDK
         if: steps.signing.outputs.configured == 'true' && steps.ndk-cache.outputs.cache-hit != 'true'
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;27.0.12077973"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "ndk;27.0.12077973"
       - uses: actions/setup-node@v4
         if: steps.signing.outputs.configured == 'true'
         with:
@@ -146,6 +145,11 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm -C web install --no-audit --no-fund
+      - name: Install protoc
+        if: steps.signing.outputs.configured == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
       - name: Build apk
         if: steps.signing.outputs.configured == 'true'
         env:
