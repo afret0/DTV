@@ -12,7 +12,6 @@ target/
 **/*.rs.bk
 Cargo.lock
 .cargo/
-src-tauri/gen/android/
 src-tauri/keys/private.key
 next-env.d.ts
 

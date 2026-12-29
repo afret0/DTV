@@ -15,7 +15,15 @@ fn main() -> Result<()> {
         )
         .expect("Failed to compile danmu protos");
 
-    tauri_build::build(); // Call this if it's needed by your Tauri setup, otherwise can be removed if you handle tauri specific build steps elsewhere.
+    tauri_build::try_build(
+        tauri_build::Attributes::new().plugin(
+            "update-install",
+            tauri_build::InlinedPlugin::new()
+                .commands(&["install_apk"])
+                .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+        ),
+    )
+    .expect("failed to run tauri build");
 
     Ok(())
 }

@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - src-tauri/tauri.conf.json
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      exists: ${{ steps.ver.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "bad version: $version" >&2
+            exit 1
+          fi
+          if gh release view "v$version" >/dev/null 2>&1; then
+            exists=true
+          else
+            exists=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+          echo "version=$version exists=$exists"
+
+  macos:
+    needs: detect
+    if: needs.detect.outputs.exists == 'false'
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      VER: ${{ needs.detect.outputs.version }}
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: brew install protobuf pkg-config nasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          shared-key: macos-release
+      - name: Install frontend dependencies
+        run: |
+          npm install --no-audit --no-fund
+          npm -C web install --no-audit --no-fund
+      - name: Build dmg
+        run: npx tauri build --bundles dmg
+      - name: Collect artifact
+        run: |
+          cp "src-tauri/target/release/bundle/dmg/DTV_${VER}_aarch64.dmg" "DTV-${VER}-aarch64.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: DTV-${{ env.VER }}-aarch64.dmg
+          retention-days: 1
+          if-no-files-found: error
+
+  android:
+    needs: detect
+    if: needs.detect.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      VER: ${{ needs.detect.outputs.version }}
+      JAVA_TOOL_OPTIONS: -XX:-UsePerfData
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup release signing
+        id: signing
+        env:
+          KS_B64: ${{ secrets.DTV_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/dtv.keystore"
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DTV_KEYSTORE_BASE64 not configured, skipping apk artifact"
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.signing.outputs.configured == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        if: steps.signing.outputs.configured == 'true'
+      - name: Cache NDK
+        if: steps.signing.outputs.configured == 'true'
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/27.0.12077973
+          key: android-ndk-27.0.12077973
+      - name: Install NDK
+        if: steps.signing.outputs.configured == 'true' && steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.0.12077973"
+      - uses: actions/setup-node@v4
+        if: steps.signing.outputs.configured == 'true'
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - uses: dtolnay/rust-toolchain@nightly
+        if: steps.signing.outputs.configured == 'true'
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        if: steps.signing.outputs.configured == 'true'
+        with:
+          workspaces: './src-tauri -> target'
+          shared-key: android-release
+      - name: Install frontend dependencies
+        if: steps.signing.outputs.configured == 'true'
+        run: |
+          npm install --no-audit --no-fund
+          npm -C web install --no-audit --no-fund
+      - name: Build apk
+        if: steps.signing.outputs.configured == 'true'
+        env:
+          NDK_HOME: /usr/local/lib/android/sdk/ndk/27.0.12077973
+          BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/local/lib/android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+        run: npx tauri android build --apk
+      - name: Align and sign apk
+        if: steps.signing.outputs.configured == 'true'
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          unsigned=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+          "$BT/zipalign" -f -p 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/dtv.keystore" \
+            --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey \
+            --out "DTV-${VER}-universal.apk" "$RUNNER_TEMP/aligned.apk"
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.configured == 'true'
+        with:
+          name: android
+          path: DTV-${{ env.VER }}-universal.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: [detect, macos, android]
+    if: needs.detect.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VER: ${{ needs.detect.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## 安装说明
+
+          - **macOS (Apple Silicon)**：下载 dmg 拖入「应用程序」。浏览器下载首次打开若提示「Apple 无法验证」，终端执行一次：
+
+          ```bash
+          xattr -dr com.apple.quarantine /Applications/DTV.app
+          ```
+
+          - **Android**：下载 universal apk 直接安装（与既有安装包同签名，可覆盖升级）。
+          - 应用内「检查更新 → 下载并安装」不受浏览器 quarantine 影响。
+          EOF
+          gh release create "v$VER" dist/* --target "$GITHUB_SHA" --title "DTV v$VER" --generate-notes --notes-file release-notes.md
+      - name: Prune old releases
+        run: |
+          gh release list --limit 200 --json tagName,createdAt --jq 'sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            gh release delete "$tag" --yes --cleanup-tag
+          done

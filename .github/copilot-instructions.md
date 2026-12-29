@@ -69,7 +69,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$NDK_HOME/toolchains/llvm/prebuilt/da
 - NDK 用**本机实际装好的 27.x**（先 `ls ~/Library/Android/sdk/ndk` 核对；本机 2026-12-28 核实为 `27.0.12077973`，多机可能不同）；**28.x 会让 rquickjs-sys 的 bindgen 失败，别用**；缺 `BINDGEN_EXTRA_CLANG_ARGS` 会报 `stdio.h not found`。
 - **dmg 与 apk 必须串行**：同一个 cargo workspace 锁，并行会互相阻塞/失败。
 - **Gradle wrapper 下新发行包/新依赖必须走 Clash**：wrapper 的 JVM 不读 shell 的 proxy env，直连 services.gradle.org 必失败（2026-12-28 实测）；构建前 `export GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1087 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1087"`（走既有 Clash，禁直连）。
-- **Gradle 9 适配（2026-12-28 用户拍板改 BuildTask 适配，两处都已落）**：① tauri 模板 `gen/android/buildSrc/.../BuildTask.kt` 的 `project.exec { args(...) }` DSL 在 Gradle 9 已删除（报 `Unresolved reference 'args'`），改 `open class BuildTask @Inject constructor(private val execOperations: ExecOperations)` + `execOperations.exec { ... }`（javax.inject.Inject / org.gradle.process.ExecOperations）；② wrapper 钉 **9.5.1**（9.5 系实际发行版本号，无 `9.5` 裸名）：AGP 8.11 依赖 Gradle 9.6+ 已删除的 InternalProblems 内部 API，9.7.1 直接起不来（Gradle 官方报错指引 use Gradle 9.5），升 AGP 9.x 风险大不采；9.5.1 实测出包成功。**gen/android 是 ignored 生成目录，tauri 重新 init/升级 CLI 会覆盖这两处**——复发就照此重打，别回退到 Gradle 8。
+- **Gradle 9 适配（2026-12-28 用户拍板改 BuildTask 适配，两处都已落）**：① tauri 模板 `gen/android/buildSrc/.../BuildTask.kt` 的 `project.exec { args(...) }` DSL 在 Gradle 9 已删除（报 `Unresolved reference 'args'`），改 `open class BuildTask @Inject constructor(private val execOperations: ExecOperations)` + `execOperations.exec { ... }`（javax.inject.Inject / org.gradle.process.ExecOperations）；② wrapper 钉 **9.5.1**（9.5 系实际发行版本号，无 `9.5` 裸名）：AGP 8.11 依赖 Gradle 9.6+ 已删除的 InternalProblems 内部 API，9.7.1 直接起不来（Gradle 官方报错指引 use Gradle 9.5），升 AGP 9.x 风险大不采；9.5.1 实测出包成功。**3.1.104 起 gen/android 已入库**（发布 CI 需要），Gradle 9 两处修复随仓库走；tauri 重新 init/升级 CLI 仍可能覆盖它们——复发就照此重打，别回退到 Gradle 8。`tauri.settings.gradle`（含本机绝对路径）与 generated Kotlin/jniLibs/.so 由 gen/android 内层 .gitignore 排除，别把它们 add 进库。
 - 产物 `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk`
   —— **文件名不带版本号**，拷之前先看 mtime 确认是本轮新包。
 - 签名（本机用 debug key）：
@@ -145,6 +145,46 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 
 提交信息格式：`<版本号>: <中文描述>`。
 
+## 更新链（3.1.104 起，照 flutter/rssReader 先例，改这块前先读）
+
+用户拍板：**CI 构建发布 + 应用内下载安装**，平台只发 mac arm dmg + universal apk，
+Android CI 签名用本机 debug.keystore（repo secret `DTV_KEYSTORE_BASE64`，密码 android、
+alias androiddebugkey——保证已装手机覆盖升级不断签名）。
+
+- **检查更新只看本仓库**：`version_check.rs` 查
+  `api.github.com/repos/afret0/DTV/releases/latest`（独立 reqwest client，走系统代理；
+  共享 client 是 no_proxy 的，别复用它查 GitHub——中国直连必超时）。
+  旧版查上游作者的 workers.dev（永远 3.0.3）导致「永远已是最新」，别改回去。
+- **发布 = push 版本号到 main**：`.github/workflows/release.yml` 由
+  `src-tauri/tauri.conf.json` 变更触发 → detect（release 已存在则全跳过）→
+  macos-latest 出 arm dmg + ubuntu 出 apk（NDK 27.0.12077973，同本机）→
+  `gh release create v<版本>` 并只保留最近 10 个 release。
+  旧 tag 触发的 build.yml / windows-build.yml **已删除**——gh release create 会建 tag，
+  留着它们会被级联触发。CI 用 npm（双 lock 都在），别换成 pnpm（本机 corepack 坏过）。
+- **应用内下载安装**（navbar 更新弹窗）：`download_update_cmd`（URL 必须
+  `github.com/afret0/DTV/releases/download/` 前缀、文件名防穿越、apk≥1MB/dmg≥5MB、
+  `.part` 原子落盘到 app_cache_dir/updates、事件 `update-download-progress` 200ms 节流）→
+  mac 走 `install_update_cmd`（hdiutil attach → ditto 到同级 staging → rename 三步 swap
+  带失败回滚 → sleep 1 open 新包 → app.exit；**不能 app.restart()**——旧二进制已被改名，
+  restart 会拉起旧包）；Android 走 `plugin:update-install|install_apk`。
+- **Android 安装插件**：`gen/android/.../UpdateInstallPlugin.kt`（@TauriPlugin，方法名
+  **installApk 驼峰**——core 会 `heck::AsLowerCamelCase` 转换 JS 命令名）；Kotlin 侧无
+  权限时先跳系统「安装未知应用」设置页并 reject `need_install_permission`，前端提示后
+  用户再点一次。FileProvider（manifest 既有 `${applicationId}.fileprovider` + cache-path）
+  覆盖 app_cache_dir，无需改 file_paths。R8 keep 由 tauri-android consumer-rules 的
+  `@TauriPlugin` 规则自动覆盖，别另写 proguard。
+- **inline 插件 ACL 三件套缺一不可**（踩过才知道）：① `build.rs`
+  `tauri_build::Attributes::new().plugin("update-install", InlinedPlugin::new()
+  .commands(&["install_apk"]).default_permission(AllowAllCommands))`；
+  ② capability 加 `"update-install:default"`；③ 插件名必须 **kebab-case**
+  （`update_install` 带下划线直接被 ACL 解析拒掉）。JS/移动端命令不经 Rust
+  invoke_handler，直通 Kotlin PluginManager，方法名=命令的 lowerCamelCase。
+- **回归配方**：会话 files/update_flow_test.py（mock check_version_cmd 带 assets +
+  listen 回调捕获 + 下载进度事件回放），覆盖 mac 下载安装 / android 安装 / 权限引导 /
+  windows 与无 assets 时只留跳转按钮。
+- 浏览器实测 Esc 关不掉播放器 overlay（xgplayer keyShortcut 吞键嫌疑），
+  回归脚本关闭播放器一律 DOM click `button[aria-label="关闭播放器"]`，别用 Esc。
+
 ## 任务完成后：自动提交 push + 出包（本仓库例外，2026-11-19 用户确认）
 
 本仓库 2026-11-19 即获用户常设授权：任务完成后**自动 commit + 自动 push，不再逐次询问**，
@@ -152,7 +192,9 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 
 - 前提不变：改动本身要先经用户同意（未经同意不动代码）；只提交本轮范围内的改动。
 - 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app 并自动重启**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
-  纯文档 / instructions 改动也出包；这类改动不算用户可感知，不 bump 版本号。
+  **3.1.104 起 push 含 tauri.conf.json 版本号变更会触发 release CI**（见「更新链」节）：
+  push 后用 `gh run watch` 盯到 release 发布成功再收尾；CI 失败要报告并修复，不能让版本断更。
+  纯文档 / instructions 改动也出包；这类改动不算用户可感知，不 bump 版本号（也就不触发 CI）。
 - commit message 沿用 `<版本号>: <中文描述>` + Copilot trailer；push 到 origin 当前分支。
 - 构建或验证失败：不 commit 不 push，先报告失败原因。push 遇远程更新 / hooks 拦截：停下报告，不 force、不 amend。
 - 用户当轮明确说「不要构建 / 不要提交 / 不要 push」时以当轮指示为准；只读任务不触发本流程。
@@ -446,7 +488,7 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 - 桌面：`./node_modules/.bin/tauri icon images/icon.png` 会**多生成**仓库不收录的
   Square*/StoreLogo/64x64/icon.png/ios/，生成后删掉，只保留原六件套
   （32/128/128@2x/512/icns/ico）；**512x512 它不生成**，用 Pillow 从源图 LANCZOS 补。
-- Android：`src-tauri/gen/android/` 整体 gitignore，mipmap 不入库；本机出包前从源图
+- Android：`src-tauri/gen/android/` **3.1.104 起入库**（mipmap 像素图标随之入库，CI 出包不再需要本机重生成）；本机若重生成图标，从源图
   直接 LANCZOS 缩放替换 `ic_launcher`/`ic_launcher_round`/`ic_launcher_foreground`
   （48/72/96/144/192，foreground 108..432；round 沿用现状不做圆形裁切）。
 - 核验：dmg 挂载后比 `DTV.app/Contents/Resources/*.icns` md5；apk 内资源名被 AAPT2

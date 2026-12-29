@@ -3,9 +3,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom";
 import { AnimatePresence, m } from "framer-motion";
-import { ChevronDown, Cloud, ExternalLink, LayoutGrid, MonitorSmartphone, Moon, Search, Sun, ThumbsUp, X } from "lucide-react";
+import { ChevronDown, Cloud, Download, ExternalLink, LayoutGrid, MonitorSmartphone, Moon, Search, Sun, ThumbsUp, X } from "lucide-react";
 import { usePathname } from "next/navigation";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import styles from "./navbar.module.css";
 import { LanSyncModal } from "./lan_sync_modal";
@@ -20,15 +21,25 @@ import { usePlayerOverlay } from "@/state/playerOverlay/PlayerOverlayProvider";
 
 type UiPlatform = "douyu" | "douyin" | "huya" | "bilibili" | "custom";
 
+type UpdateAssetInfo = { name: string; url: string; size: number };
+
 type VersionInfo = {
   version: string;
   title?: string;
   notes?: string[];
   url?: string;
   published_at?: string;
+  assets?: UpdateAssetInfo[];
 };
 
-const GITHUB_RELEASES_URL = "https://github.com/chen-zeong/DTV/releases";
+const GITHUB_RELEASES_URL = "https://github.com/afret0/DTV/releases";
+
+function pickUpdateAsset(assets: UpdateAssetInfo[] | undefined, os: string): UpdateAssetInfo | null {
+  if (!assets?.length) return null;
+  if (os === "android") return assets.find((a) => a.name.endsWith(".apk")) ?? null;
+  if (os === "macos") return assets.find((a) => a.name.endsWith(".dmg")) ?? null;
+  return null;
+}
 
 const basePlatforms: Array<{ id: Exclude<UiPlatform, "custom">; name: string }> = [
   { id: "douyu", name: "斗鱼" },
@@ -101,6 +112,56 @@ export function Navbar({
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
   const [hasUpdate, setHasUpdate] = useState(false);
   const [localVersion, setLocalVersion] = useState<string>("");
+  const [osName, setOsName] = useState<string>("");
+  const [updatePhase, setUpdatePhase] = useState<"idle" | "downloading" | "installing" | "done">("idle");
+  const [updateProgress, setUpdateProgress] = useState<{ received: number; total: number | null } | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<string>("plugin:os|platform").then((p) => {
+      if (!cancelled) setOsName(p);
+    }).catch(() => {});
+    let unlisten: (() => void) | null = null;
+    void listen<{ received: number; total: number | null }>("update-download-progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const updateAsset = useMemo(() => pickUpdateAsset(versionInfo?.assets, osName), [versionInfo, osName]);
+  const canInstallInApp = !!updateAsset && (osName === "android" || osName === "macos");
+
+  const startDownloadAndInstall = useCallback(async () => {
+    if (!updateAsset || updatePhase === "downloading" || updatePhase === "installing") return;
+    setUpdateError(null);
+    setUpdatePhase("downloading");
+    setUpdateProgress({ received: 0, total: updateAsset.size || null });
+    try {
+      const path = await invoke<string>("download_update_cmd", { url: updateAsset.url, fileName: updateAsset.name });
+      setUpdatePhase("installing");
+      if (osName === "android") {
+        await invoke("plugin:update-install|install_apk", { path });
+        setUpdatePhase("done");
+      } else {
+        await invoke("install_update_cmd", { path });
+      }
+    } catch (e) {
+      const msg = String(e ?? "");
+      setUpdatePhase("idle");
+      if (msg.includes("need_install_permission")) {
+        setUpdateError("请在系统设置中允许 DTV 安装应用，返回后再次点击「下载并安装」");
+      } else {
+        setUpdateError(`更新失败：${msg}`);
+      }
+    }
+  }, [updateAsset, updatePhase, osName]);
   // 云同步心跳：每分钟检查一次是否到了自动同步周期（到点读云端，谁新覆盖谁）。
   useEffect(() => {
     const tick = () => {
@@ -197,7 +258,11 @@ export function Navbar({
             title: typeof remote.title === "string" ? remote.title : undefined,
             notes: Array.isArray(remote.notes) ? remote.notes.filter((x: any) => typeof x === "string") : undefined,
             url: typeof remote.url === "string" ? remote.url : undefined,
-            published_at: typeof remote.published_at === "string" ? remote.published_at : undefined
+            published_at: typeof remote.published_at === "string" ? remote.published_at : undefined,
+            assets: Array.isArray(remote.assets)
+              ? remote.assets.filter((a: any) => a && typeof a.name === "string" && typeof a.url === "string")
+                  .map((a: any) => ({ name: a.name, url: a.url, size: typeof a.size === "number" ? a.size : 0 }))
+              : undefined
           };
           setVersionInfo(info);
         }
@@ -837,7 +902,34 @@ export function Navbar({
                   </ul>
                 ) : null}
 
+                {updateError ? <div className={styles.updateError}>{updateError}</div> : null}
+                {updatePhase === "downloading" && updateProgress ? (
+                  <div className={styles.updateProgress}>
+                    下载中 {(updateProgress.received / 1048576).toFixed(1)}MB
+                    {updateProgress.total ? ` / ${(updateProgress.total / 1048576).toFixed(1)}MB` : ""}
+                  </div>
+                ) : null}
+                {updatePhase === "installing" ? (
+                  <div className={styles.updateProgress}>
+                    {osName === "android" ? "请在系统弹窗中确认安装…" : "安装中，应用即将自动重启…"}
+                  </div>
+                ) : null}
+                {updatePhase === "done" ? (
+                  <div className={styles.updateProgress}>已交给系统安装器，完成后请重新打开 DTV</div>
+                ) : null}
+
                 <div className={styles.updateActions}>
+                  {hasUpdate && canInstallInApp ? (
+                    <button
+                      type="button"
+                      className={styles.primaryBtn}
+                      disabled={updatePhase === "downloading" || updatePhase === "installing"}
+                      onClick={() => void startDownloadAndInstall()}
+                    >
+                      <Download size={16} />
+                      {updatePhase === "downloading" ? "下载中…" : updatePhase === "installing" ? "安装中…" : "下载并安装"}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className={styles.primaryBtn}

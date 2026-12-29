@@ -573,7 +573,23 @@
 .updateActions {
   display: flex;
   justify-content: flex-end;
+  gap: 10px;
   margin-top: 14px;
+}
+
+.updateProgress {
+  margin-top: 10px;
+  font-size: var(--text-sm);
+  font-weight: 800;
+  color: var(--secondary-text);
+}
+
+.updateError {
+  margin-top: 10px;
+  font-size: var(--text-sm);
+  font-weight: 800;
+  line-height: 1.6;
+  color: var(--danger);
 }
 
 .primaryBtn {

@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
+mod update_install;
 mod version_check;
 use platforms::common::{DouyinDanmakuState, FollowHttpClient, HuyaDanmakuState};
 use platforms::douyin::danmu::signature::generate_douyin_ms_token;
@@ -338,6 +339,16 @@ fn heal_main_window_geometry(app: &tauri::AppHandle) {
     });
 }
 
+fn build_update_install_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("update-install")
+        .setup(|_app, _api| {
+            #[cfg(target_os = "android")]
+            _api.register_android_plugin("com.dtv.app", "UpdateInstallPlugin")?;
+            Ok(())
+        })
+        .build()
+}
+
 // Main function corrected
 pub fn run_app() {
     logging::init();
@@ -361,7 +372,8 @@ pub fn run_app() {
 
     let builder = tauri::Builder::default()
             .plugin(tauri_plugin_os::init())
-            .plugin(tauri_plugin_opener::init());
+            .plugin(tauri_plugin_opener::init())
+            .plugin(build_update_install_plugin());
             #[cfg(not(target_os = "android"))]
             let builder = builder.plugin(tauri_plugin_window_state::Builder::default()
                 .with_state_flags(
@@ -466,6 +478,8 @@ pub fn run_app() {
                 platforms::huya::search::search_huya_anchors,
                 open_in_default_browser,
                 version_check::check_version_cmd,
+                update_install::download_update_cmd,
+                update_install::install_update_cmd,
             ])
             .run(tauri::generate_context!())
             .expect("error while running tauri application");
