@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
-#
-# 本机发布：把本地构建好的 dmg + apk 发到 GitHub Release，替代 GitHub runner。
-# 版本号读 src-tauri/tauri.conf.json；产物优先取本轮构建输出，其次 ~/Downloads。
-# 幂等：release 已存在则 --clobber 覆盖资产。发布后仅保留最近 10 个 release。
-# 依赖 gh（走既有 Clash 代理）；仓库固定 afret0/DTV（origin 是 fork，gh 默认会
-# 解析到上游作者仓库，必须显式 GH_REPO）。
 set -euo pipefail
 
-REPO="afret0/DTV"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-TAG="v${VER}"
 DMG_NAME="DTV-${VER}-aarch64.dmg"
 APK_NAME="DTV-${VER}-universal.apk"
 
@@ -37,41 +29,56 @@ APK_BYTES="$(stat -f%z "$APK_SRC")"
 if [ "$DMG_BYTES" -lt 5242880 ]; then echo "ERROR: dmg 过小(${DMG_BYTES}B)，疑似坏包: $DMG_SRC" >&2; exit 1; fi
 if [ "$APK_BYTES" -lt 1048576 ]; then echo "ERROR: apk 过小(${APK_BYTES}B)，疑似坏包: $APK_SRC" >&2; exit 1; fi
 
-DIST="$(mktemp -d)"
-trap 'rm -rf "$DIST"' EXIT
-cp "$DMG_SRC" "$DIST/$DMG_NAME"
-cp "$APK_SRC" "$DIST/$APK_NAME"
-
-NOTES="$DIST/notes.md"
-cat > "$NOTES" <<'EOF'
-## 安装说明
-
-- **macOS (Apple Silicon)**：下载 dmg 拖入「应用程序」。浏览器下载首次打开若提示「Apple 无法验证」，终端执行一次：
-
-```bash
-xattr -dr com.apple.quarantine /Applications/DTV.app
-```
-
-- **Android**：下载 universal apk 直接安装（与既有安装包同签名，可覆盖升级）。
-- 应用内「检查更新 → 下载并安装」不受浏览器 quarantine 影响。
-EOF
-
-export GH_REPO="$REPO"
-echo "发布 ${TAG} → ${REPO}"
-echo "  dmg: $DMG_SRC (${DMG_BYTES}B)"
-echo "  apk: $APK_SRC (${APK_BYTES}B)"
-if gh release view "$TAG" >/dev/null 2>&1; then
-  gh release upload "$TAG" "$DIST/$DMG_NAME" "$DIST/$APK_NAME" --clobber
-else
-  gh release create "$TAG" "$DIST/$DMG_NAME" "$DIST/$APK_NAME" \
-    --target "$(git rev-parse HEAD)" --title "DTV v${VER}" --generate-notes --notes-file "$NOTES"
+envfile="${DTV_WEBDAV_ENV:-$HOME/.config/webdav/webdav.env}"
+if [ ! -f "$envfile" ]; then
+  echo "missing webdav env: $envfile" >&2
+  exit 1
+fi
+vals=()
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line//[[:space:]]/}"
+  if [ -n "$line" ]; then vals+=("$line"); fi
+done < "$envfile"
+WD_URL="${vals[0]:-}"
+WD_USER="${vals[1]:-}"
+WD_PASS="${vals[2]:-}"
+base="${WD_URL%/}/dtv"
+if [ -z "$WD_URL" ] || [ -z "$WD_USER" ] || [ -z "$WD_PASS" ]; then
+  echo "webdav env incomplete (need url/user/pass lines)" >&2
+  exit 1
 fi
 
-gh release list --limit 200 --json tagName,createdAt \
-  --jq 'sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
-  | while read -r t; do
-      [ -n "$t" ] || continue
-      gh release delete "$t" --yes --cleanup-tag || true
-    done
+upload() {
+  local f="$1" name="$2"
+  curl -fsS -m 60 --noproxy '*' -u "$WD_USER:$WD_PASS" -X MKCOL "$base/" || true
+  curl -fsS -m 60 --noproxy '*' -u "$WD_USER:$WD_PASS" -X MKCOL "$base/$VER/" || true
+  curl -fsS -m 900 --noproxy '*' --speed-time 60 --speed-limit 10240 --retry 2 --retry-all-errors --retry-delay 5 -u "$WD_USER:$WD_PASS" -T "$f" "$base/$VER/$name"
+  shasum -a 256 "$f" | awk '{print $1}' > "$f.sha256"
+  curl -fsS -m 60 --noproxy '*' -u "$WD_USER:$WD_PASS" -T "$f.sha256" "$base/$VER/$name.sha256"
+  echo "uploaded $name + sha256"
+}
 
-echo "完成: https://github.com/${REPO}/releases/tag/${TAG}"
+echo "镜像直传 ${VER} → $base"
+upload "$DMG_SRC" "$DMG_NAME"
+upload "$APK_SRC" "$APK_NAME"
+
+python3 - "$base" "$WD_USER" "$WD_PASS" <<'PY'
+import base64, json, re, sys, urllib.request
+base, user, pw = sys.argv[1:4]
+op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+auth = 'Basic ' + base64.b64encode(f'{user}:{pw}'.encode()).decode()
+def req(url, method='GET'):
+    return op.open(urllib.request.Request(url, method=method, headers={'Authorization': auth}), timeout=30)
+root = json.load(req(base + '/?json'))
+vers = [p['name'] for p in root.get('paths', [])
+        if p.get('path_type') == 'Dir' and re.fullmatch(r'\d+\.\d+\.\d+', p['name'])]
+vers.sort(key=lambda v: [int(x) for x in v.split('.')])
+for v in vers[:-2]:
+    req(f'{base}/{v}/', 'DELETE')
+    print('pruned mirror version', v)
+PY
+
+LOG="$ROOT/src-tauri/target/release/publish_${VER}.log"
+mkdir -p "$(dirname "$LOG")"
+nohup bash "$ROOT/scripts/publish_github.sh" >"$LOG" 2>&1 &
+echo "GitHub release 异步发布中（不阻塞）: $LOG"

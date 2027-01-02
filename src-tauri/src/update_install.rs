@@ -1,6 +1,8 @@
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
+use crate::version_check::MIRROR_BASE;
+
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/afret0/DTV/releases/download/";
 const MIN_APK_BYTES: u64 = 1_000_000;
 const MIN_DMG_BYTES: u64 = 5_000_000;
@@ -42,27 +44,86 @@ fn validate_asset(url: &str, file_name: &str) -> Result<u64, String> {
     }
 }
 
-#[tauri::command]
-pub async fn download_update_cmd(
-    app: tauri::AppHandle,
-    url: String,
-    file_name: String,
-) -> Result<String, String> {
-    let min_bytes = validate_asset(&url, &file_name)?;
+fn mirror_candidate(url: &str, file_name: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix(RELEASE_DOWNLOAD_PREFIX)?;
+    let (tag, name) = rest.split_once('/')?;
+    if name != file_name || name.contains('/') {
+        return None;
+    }
+    let ver = tag.strip_prefix('v')?;
+    let parts: Vec<&str> = ver.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.parse::<u32>().is_ok()) {
+        return None;
+    }
+    Some((
+        format!("{MIRROR_BASE}/{ver}/{file_name}"),
+        format!("{MIRROR_BASE}/{ver}/{file_name}.sha256"),
+    ))
+}
 
-    use tauri::Manager;
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("updates");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(&file_name);
-    let part = dir.join(format!("{file_name}.part"));
+async fn resolve_mirror(url: &str, file_name: &str) -> Option<(String, String)> {
+    let (pkg, sidecar) = mirror_candidate(url, file_name)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let sha = client
+        .get(&sidecar)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?
+        .trim()
+        .to_string();
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let head = client.head(&pkg).send().await.ok()?;
+    if !head.status().is_success() {
+        return None;
+    }
+    let len: u64 = head
+        .headers()
+        .get("content-length")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    if len == 0 {
+        return None;
+    }
+    Some((pkg, sha))
+}
 
-    let client = update_http_client(None)?;
+fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+async fn download_to_part(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    url: &str,
+    part: &std::path::Path,
+    min_bytes: u64,
+) -> Result<u64, String> {
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("download request failed: {e}"))?;
@@ -78,7 +139,7 @@ pub async fn download_update_cmd(
 
     use tauri::Emitter;
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(&part)
+    let mut file = tokio::fs::File::create(part)
         .await
         .map_err(|e| e.to_string())?;
     let mut received: u64 = 0;
@@ -100,10 +161,57 @@ pub async fn download_update_cmd(
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
     if received < min_bytes || total.map(|t| received != t).unwrap_or(false) {
-        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(part);
         return Err(format!("incomplete download: {received} bytes"));
     }
+    Ok(received)
+}
+
+#[tauri::command]
+pub async fn download_update_cmd(
+    app: tauri::AppHandle,
+    url: String,
+    file_name: String,
+) -> Result<String, String> {
+    let min_bytes = validate_asset(&url, &file_name)?;
+
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(&file_name);
+    let part = dir.join(format!("{file_name}.part"));
+
+    let mirror = resolve_mirror(&url, &file_name).await;
+    let mut mirror_received: Option<u64> = None;
+    if let Some((murl, sha)) = &mirror {
+        let mclient = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("DTV-update")
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
+        if let Ok(n) = download_to_part(&app, &mclient, murl, &part, min_bytes).await {
+            if sha256_file(&part).ok().as_deref() == Some(sha.as_str()) {
+                mirror_received = Some(n);
+            } else {
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+    }
+    let received = match mirror_received {
+        Some(n) => n,
+        None => {
+            let client = update_http_client(None)?;
+            download_to_part(&app, &client, &url, &part, min_bytes).await?
+        }
+    };
+
     std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+    use tauri::Emitter;
     let _ = app.emit(
         "update-download-progress",
         DownloadProgress {
@@ -243,5 +351,39 @@ mod tests {
         assert!(validate_asset(ok, "").is_err());
         let dmg = "https://github.com/afret0/DTV/releases/download/v3.1.104/DTV-3.1.104-aarch64.dmg";
         assert_eq!(validate_asset(dmg, "DTV-3.1.104-aarch64.dmg").unwrap(), MIN_DMG_BYTES);
+    }
+
+    #[test]
+    fn mirror_candidate_extracts_version_and_name() {
+        let (pkg, sidecar) = mirror_candidate(
+            "https://github.com/afret0/DTV/releases/download/v3.1.106/DTV-3.1.106-universal.apk",
+            "DTV-3.1.106-universal.apk",
+        )
+        .unwrap();
+        assert_eq!(
+            pkg,
+            "https://webdav.afreto.top/updates/dtv/3.1.106/DTV-3.1.106-universal.apk"
+        );
+        assert!(sidecar.ends_with(".apk.sha256"));
+    }
+
+    #[test]
+    fn mirror_candidate_rejects_mismatch_and_garbage() {
+        assert!(mirror_candidate(
+            "https://github.com/afret0/DTV/releases/download/v3.1.106/a.apk",
+            "b.apk"
+        )
+        .is_none());
+        assert!(mirror_candidate("https://evil.com/x.apk", "x.apk").is_none());
+        assert!(mirror_candidate(
+            "https://github.com/afret0/DTV/releases/download/nightly/a.apk",
+            "a.apk"
+        )
+        .is_none());
+        assert!(mirror_candidate(
+            "https://github.com/afret0/DTV/releases/download/v3.1/a.apk",
+            "a.apk"
+        )
+        .is_none());
     }
 }

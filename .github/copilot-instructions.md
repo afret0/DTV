@@ -78,6 +78,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$NDK_HOME/toolchains/llvm/prebuilt/da
 ```
 
 - NDK 用**本机实际装好的 27.x**（先 `ls ~/Library/Android/sdk/ndk` 核对；本机 2026-12-28 核实为 `27.0.12077973`，多机可能不同）；**28.x 会让 rquickjs-sys 的 bindgen 失败，别用**；缺 `BINDGEN_EXTRA_CLANG_ARGS` 会报 `stdio.h not found`。
+- **universal apk 需四个 android target 全装**：`aarch64-linux-android`/`armv7-linux-androideabi`/`x86_64-linux-android`/`i686-linux-android`。缺 i686 时 `rustBuildX86Release` 报 `can't find crate for core/std`（2027-01-02 实证）。`rustup target add i686-linux-android` 走 Clash 极慢时改国内镜像：`RUSTUP_DIST_SERVER=https://rsproxy.cn rustup target add i686-linux-android`（秒装，与 flutter-io.cn 同类国内源）。
 - **dmg 与 apk 必须串行**：同一个 cargo workspace 锁，并行会互相阻塞/失败。
 - **Gradle wrapper 下新发行包/新依赖必须走 Clash**：wrapper 的 JVM 不读 shell 的 proxy env，直连 services.gradle.org 必失败（2026-12-28 实测）；构建前 `export GRADLE_OPTS="-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1087 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1087"`（走既有 Clash，禁直连）。
 - **Gradle 9 适配（2026-12-28 用户拍板改 BuildTask 适配，两处都已落）**：① tauri 模板 `gen/android/buildSrc/.../BuildTask.kt` 的 `project.exec { args(...) }` DSL 在 Gradle 9 已删除（报 `Unresolved reference 'args'`），改 `open class BuildTask @Inject constructor(private val execOperations: ExecOperations)` + `execOperations.exec { ... }`（javax.inject.Inject / org.gradle.process.ExecOperations）；② wrapper 钉 **9.5.1**（9.5 系实际发行版本号，无 `9.5` 裸名）：AGP 8.11 依赖 Gradle 9.6+ 已删除的 InternalProblems 内部 API，9.7.1 直接起不来（Gradle 官方报错指引 use Gradle 9.5），升 AGP 9.x 风险大不采；9.5.1 实测出包成功。**3.1.104 起 gen/android 已入库**（发布 CI 需要），Gradle 9 两处修复随仓库走；tauri 重新 init/升级 CLI 仍可能覆盖它们——复发就照此重打，别回退到 Gradle 8。`tauri.settings.gradle`（含本机绝对路径）与 generated Kotlin/jniLibs/.so 由 gen/android 内层 .gitignore 排除，别把它们 add 进库。
@@ -156,31 +157,38 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 
 提交信息格式：`<版本号>: <中文描述>`。
 
-## 更新链（3.1.104 起；3.1.106 起发布改本机，改这块前先读）
+## 更新链（3.1.104 起；3.1.106 发布改本机；3.1.107 镜像优先+异步 release，改这块前先读）
 
 用户拍板：**应用内下载安装**，平台只发 mac arm dmg + universal apk，
 签名用本机 debug.keystore（密码 android、alias androiddebugkey——保证已装手机覆盖
 升级不断签名；CI 兜底通道的同一把钥匙存在 repo secret `DTV_KEYSTORE_BASE64`）。
 **2027-01-02 用户拍板：不再用 GitHub runner 打包，改本机打包发布**。
 
-- **检查更新只看本仓库**：`version_check.rs` 查
-  `api.github.com/repos/afret0/DTV/releases/latest`（独立 reqwest client，走系统代理；
-  共享 client 是 no_proxy 的，别复用它查 GitHub——中国直连必超时）。
+- **检查更新镜像优先（3.1.107 用户拍板）**：`version_check.rs` 先查 WebDAV 镜像
+  `https://webdav.afreto.top/updates/dtv/?json`（dufs JSON 列举，no_proxy 国内直连，8s 超时）
+  → 取最大三段版本目录 → 目录 `?json` 里**有 `.sha256` 副文件的包才算完整资产**（照 flutter
+  update_mirror 语义）；镜像失败/无完整包回落 GitHub `api.github.com/repos/afret0/DTV/releases/latest`
+  （独立 reqwest client 走系统代理；共享 client 是 no_proxy 的，别复用它查 GitHub——中国直连必超时）。
+  资产 url 仍填 GitHub download 形状（TS/下载守卫不变），下载时再解析镜像。
   旧版查上游作者的 workers.dev（永远 3.0.3）导致「永远已是最新」，别改回去。
 - **发布 = 本机 `scripts/publish_release.sh`**（任务收尾出包后跑，见「任务完成后」节）：
   版本读 tauri.conf.json，dmg 取构建输出/~/Downloads、apk 取 ~/Downloads 已签名包，
   资产命名 `DTV-<版本>-aarch64.dmg` / `DTV-<版本>-universal.apk`（横杠，与 CI 时代一致；
-  应用选资产只认扩展名）。幂等：release 已存在 `gh release upload --clobber`，否则
-  `gh release create --target HEAD --generate-notes` + 安装说明；按 createdAt 只保留
-  最近 10 个 release。**gh 必须 `GH_REPO=afret0/DTV`**（origin 是 fork，gh 默认解析到
-  上游作者仓库 chen-zeong/DTV，脚本已内置），走既有 Clash 代理。
+  应用选资产只认扩展名）。**先直传 WebDAV 镜像 `/updates/dtv/<ver>/`（包+`.sha256` 副文件，
+  镜像只保留最近 2 个版本）→ 后台异步 `scripts/publish_github.sh` 发 GitHub release**
+  （2027-01-02 用户拍板「本地打包传 webdav 再异步传 github release，又快又不阻塞」；
+  幂等 --clobber，保留最近 10 个 release，日志 src-tauri/target/release/publish_<ver>.log）。
+  **gh 必须 `GH_REPO=afret0/DTV`**（origin 是 fork，gh 默认解析到上游作者仓库
+  chen-zeong/DTV，脚本已内置），走既有 Clash 代理。
 - **release.yml 仅 `workflow_dispatch` 手动兜底**（本机打包坏掉时在 Actions 页手点）：
   push 不再触发任何 CI 构建。旧 tag 触发的 build.yml / windows-build.yml **已删除**——
   gh release create 会建 tag，留着它们会被级联触发（新增 workflow 时同样注意）。
   CI 用 npm（双 lock 都在），别换成 pnpm（本机 corepack 坏过）。
 - **应用内下载安装**（navbar 更新弹窗）：`download_update_cmd`（URL 必须
   `github.com/afret0/DTV/releases/download/` 前缀、文件名防穿越、apk≥1MB/dmg≥5MB、
-  `.part` 原子落盘到 app_cache_dir/updates、事件 `update-download-progress` 200ms 节流）→
+  `.part` 原子落盘到 app_cache_dir/updates、事件 `update-download-progress` 200ms 节流；
+  **3.1.107 镜像优先下载**：从 GitHub URL 解析版本+文件名 → GET 镜像 `.sha256` 副文件（64hex）
+  + HEAD 包 → 镜像下载并 sha256 校验，不符/失败自动回落 GitHub 直链；镜像 no_proxy 国内直连）→
   mac 走 `install_update_cmd`（hdiutil attach → ditto 到同级 staging → rename 三步 swap
   带失败回滚 → sleep 1 open 新包 → app.exit；**不能 app.restart()**——旧二进制已被改名，
   restart 会拉起旧包）；Android 走 `plugin:update-install|install_apk`。
