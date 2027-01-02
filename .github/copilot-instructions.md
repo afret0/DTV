@@ -54,6 +54,16 @@ export PATH="$HOME/.cargo/bin:$PATH"
 （2026-11-19 报 `Cannot find module .../corepack/v1/pnpm/.../pnpm.cjs`）。
 tauri.conf.json 的 beforeBuildCommand 走 npm，不受 pnpm 影响。
 
+**本机 dmg 打包会卡在 Finder AppleScript（3.1.105 实证，环境限制非代码 bug）**：`tauri build --bundles dmg`
+的 Rust 编译与 `DTV.app`  bundling 都成功，但最后 `bundle_dmg.sh` 的 Finder 美化 AppleScript
+（`osascript` 设窗口/图标位置）在本机环境必失败 → 整个命令报 `failed to run bundle_dmg.sh`，
+**不产出最终 dmg**。此时 `bundle/macos/DTV.app` 仍是完整新包，且失败前挂载的 `rw.<pid>.DTV_<版本>_aarch64.dmg`
+（`hdiutil info` 查 `/dev/diskN` → `/Volumes/dmg.XXXX`）内含可用 DTV.app。两条收尾路：
+① 替换 `/Applications/DTV.app` 直接从该挂载 dmg 取 app（仍属 dmg 源，替换后 `hdiutil detach /dev/diskN -force`）；
+② 要最终 dmg 就手动跑 `bundle_dmg.sh --skip-jenkins --volname DTV <out.dmg> <src目录>`（src 目录放 DTV.app + Applications 软链），
+`--skip-jenkins` 跳过 AppleScript 即成功（已验证产出 21MB 压缩 dmg）。**发布 dmg/apk 由 CI release.yml 出，不受本机此限制影响**。
+失败残留的 `rw.*.dmg` 与挂载记得清理。
+
 ### Android apk
 
 环境变量每条 export **单独一行**（同一句里后一个赋值引用不到前一个）：
