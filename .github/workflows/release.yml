@@ -1,11 +1,7 @@
+# 默认发布走本机 scripts/publish_release.sh；本 workflow 仅手动触发的兜底通道。
 name: Release
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - src-tauri/tauri.conf.json
-      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:

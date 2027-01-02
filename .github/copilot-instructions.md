@@ -61,7 +61,8 @@ tauri.conf.json 的 beforeBuildCommand 走 npm，不受 pnpm 影响。
 （`hdiutil info` 查 `/dev/diskN` → `/Volumes/dmg.XXXX`）内含可用 DTV.app。两条收尾路：
 ① 替换 `/Applications/DTV.app` 直接从该挂载 dmg 取 app（仍属 dmg 源，替换后 `hdiutil detach /dev/diskN -force`）；
 ② 要最终 dmg 就手动跑 `bundle_dmg.sh --skip-jenkins --volname DTV <out.dmg> <src目录>`（src 目录放 DTV.app + Applications 软链），
-`--skip-jenkins` 跳过 AppleScript 即成功（已验证产出 21MB 压缩 dmg）。**发布 dmg/apk 由 CI release.yml 出，不受本机此限制影响**。
+`--skip-jenkins` 跳过 AppleScript 即成功（已验证产出 21MB 压缩 dmg）。**3.1.106 起发布也走本机**，
+撞上此限制时发布用的最终 dmg 必须走 ② 补出（`rw.*` 临时镜像不是可发布产物）。
 失败残留的 `rw.*.dmg` 与挂载记得清理。
 
 ### Android apk
@@ -155,22 +156,28 @@ tauri-plugin-window-state 2.5.0 在 Moved/Resized 事件里盲存几何（含 ma
 
 提交信息格式：`<版本号>: <中文描述>`。
 
-## 更新链（3.1.104 起，照 flutter/rssReader 先例，改这块前先读）
+## 更新链（3.1.104 起；3.1.106 起发布改本机，改这块前先读）
 
-用户拍板：**CI 构建发布 + 应用内下载安装**，平台只发 mac arm dmg + universal apk，
-Android CI 签名用本机 debug.keystore（repo secret `DTV_KEYSTORE_BASE64`，密码 android、
-alias androiddebugkey——保证已装手机覆盖升级不断签名）。
+用户拍板：**应用内下载安装**，平台只发 mac arm dmg + universal apk，
+签名用本机 debug.keystore（密码 android、alias androiddebugkey——保证已装手机覆盖
+升级不断签名；CI 兜底通道的同一把钥匙存在 repo secret `DTV_KEYSTORE_BASE64`）。
+**2027-01-02 用户拍板：不再用 GitHub runner 打包，改本机打包发布**。
 
 - **检查更新只看本仓库**：`version_check.rs` 查
   `api.github.com/repos/afret0/DTV/releases/latest`（独立 reqwest client，走系统代理；
   共享 client 是 no_proxy 的，别复用它查 GitHub——中国直连必超时）。
   旧版查上游作者的 workers.dev（永远 3.0.3）导致「永远已是最新」，别改回去。
-- **发布 = push 版本号到 main**：`.github/workflows/release.yml` 由
-  `src-tauri/tauri.conf.json` 变更触发 → detect（release 已存在则全跳过）→
-  macos-latest 出 arm dmg + ubuntu 出 apk（NDK 27.0.12077973，同本机）→
-  `gh release create v<版本>` 并只保留最近 10 个 release。
-  旧 tag 触发的 build.yml / windows-build.yml **已删除**——gh release create 会建 tag，
-  留着它们会被级联触发。CI 用 npm（双 lock 都在），别换成 pnpm（本机 corepack 坏过）。
+- **发布 = 本机 `scripts/publish_release.sh`**（任务收尾出包后跑，见「任务完成后」节）：
+  版本读 tauri.conf.json，dmg 取构建输出/~/Downloads、apk 取 ~/Downloads 已签名包，
+  资产命名 `DTV-<版本>-aarch64.dmg` / `DTV-<版本>-universal.apk`（横杠，与 CI 时代一致；
+  应用选资产只认扩展名）。幂等：release 已存在 `gh release upload --clobber`，否则
+  `gh release create --target HEAD --generate-notes` + 安装说明；按 createdAt 只保留
+  最近 10 个 release。**gh 必须 `GH_REPO=afret0/DTV`**（origin 是 fork，gh 默认解析到
+  上游作者仓库 chen-zeong/DTV，脚本已内置），走既有 Clash 代理。
+- **release.yml 仅 `workflow_dispatch` 手动兜底**（本机打包坏掉时在 Actions 页手点）：
+  push 不再触发任何 CI 构建。旧 tag 触发的 build.yml / windows-build.yml **已删除**——
+  gh release create 会建 tag，留着它们会被级联触发（新增 workflow 时同样注意）。
+  CI 用 npm（双 lock 都在），别换成 pnpm（本机 corepack 坏过）。
 - **应用内下载安装**（navbar 更新弹窗）：`download_update_cmd`（URL 必须
   `github.com/afret0/DTV/releases/download/` 前缀、文件名防穿越、apk≥1MB/dmg≥5MB、
   `.part` 原子落盘到 app_cache_dir/updates、事件 `update-download-progress` 200ms 节流）→
@@ -201,10 +208,11 @@ alias androiddebugkey——保证已装手机覆盖升级不断签名）。
 并构建最新 dmg 与 apk（全局规矩 2026-12-18 起也改为任务完成自动 commit+push，本仓库不再是例外，口径一致）。
 
 - 前提不变：改动本身要先经用户同意（未经同意不动代码）；只提交本轮范围内的改动。
-- 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app 并自动重启**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push。
-  **3.1.104 起 push 含 tauri.conf.json 版本号变更会触发 release CI**（见「更新链」节）：
-  push 后用 `gh run watch` 盯到 release 发布成功再收尾；CI 失败要报告并修复，不能让版本断更。
-  纯文档 / instructions 改动也出包；这类改动不算用户可感知，不 bump 版本号（也就不触发 CI）。
+- 顺序沿用全局流程：验证 → 构建 dmg → **替换本机 /Applications/DTV.app 并自动重启**（见上节）→ 构建 apk（串行）→ 拷产物到 `~/Downloads` → commit → push →
+  **本轮 bump 过版本号时跑 `scripts/publish_release.sh` 本机发布**（3.1.106 起，见「更新链」节），
+  `gh release view v<版本> -R afret0/DTV` 核对两个资产齐全再收尾；发布失败要报告并修复，不能让版本断更。
+  未 bump 版本号的收尾（纯文档 / instructions / 脚本改动）也出包替换本机 app，但不发布新 release
+  （release 已存在时脚本只会 --clobber 覆盖同版本资产，可用于补包）。
 - commit message 沿用 `<版本号>: <中文描述>` + Copilot trailer；push 到 origin 当前分支。
 - 构建或验证失败：不 commit 不 push，先报告失败原因。push 遇远程更新 / hooks 拦截：停下报告，不 force、不 amend。
 - 用户当轮明确说「不要构建 / 不要提交 / 不要 push」时以当轮指示为准；只读任务不触发本流程。
