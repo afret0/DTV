@@ -9,6 +9,7 @@ import {
   CLOUD_REV_INCREMENTAL,
   CLOUD_SYNC_KEYS,
   isSilentWrite,
+  LAN_SYNC_KEYS,
   parseCloudLedger,
   notifyConfigMerged,
   parseLanSyncPayload,
@@ -268,6 +269,11 @@ export async function cloudSyncPull(appVersion?: string | null): Promise<string>
     return "远端还没有配置文件，先点「上传到云端」";
   }
   const payload = parseLanSyncPayload(JSON.parse(remote));
+  // 空远端保护：远端对象解析成功但条目全空（损坏/被清空的云端文件）而本地有数据时拒绝覆盖，
+  // 避免一次手动拉取把本地配置整片删光（onenote 186 / todo 空远端保护同型）。非空的部分缩水照常覆盖。
+  if (Object.keys(payload.entries).length === 0 && LAN_SYNC_KEYS.some((key) => window.localStorage.getItem(key) !== null)) {
+    throw new Error("云端配置为空，已保留本地数据；如确认要用空云端覆盖，请先在云端上传有效配置。");
+  }
   const result = applyFullLanSyncOverwrite(window.localStorage, payload.entries);
   const now = Date.now();
   const cloudAt = Date.parse(payload.exportedAt);

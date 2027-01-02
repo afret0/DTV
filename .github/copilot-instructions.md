@@ -510,6 +510,10 @@ alias androiddebugkey——保证已装手机覆盖升级不断签名）。
   `/dtv/config-sync.json` 必 500；已用 MOVE 把误传文件移进新建目录修复，存量数据不丢。
 - **条目级增量合并**：local / remote / prevItems 按 id 求并集，胜者按 ledger 时间戳。
 - **remote 里没有 ≠ 删除**；只有显式 `deletions` 才打 tombstone。
+- **手动 `cloudSyncPull` 空远端保护（3.1.105）**：远端对象解析成功但 `payload.entries` 全空
+  （损坏/被清空的云端文件）而本地有任一 `LAN_SYNC_KEYS` 数据时**抛错拒绝覆盖**，避免一次手动
+  「从云端完整覆盖」把本地配置整片删光（onenote 186 / todo 空远端保护同型）。自动轮
+  `runCloudSyncPass` 走逐条目 LWW 合并本就安全、不受影响；非空的部分缩水照常覆盖（仅空或缺才拦）。
 - **合并前必须先 `reStampLedger`**（3.1.100 起，`applyCloudPayload` 内）：墓碑只在 push 时
   落盘就晚了——取关后 5s change 轮先 pull 合并，本地已删条目还没有墓碑，云端旧条目
   直接当新增复活（真机 2026-12-27 实锤：取关可可罗后 `新增 1` 复活）。先按本地现状
