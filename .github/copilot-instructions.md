@@ -312,6 +312,22 @@ alias androiddebugkey——保证已装手机覆盖升级不断签名）。
   `huya_stages_seamless_renewal_before_signature_wall`（renew_ctx=None 旧路径时失败）。
   静默看门狗/huya-upstream-lost/换线只在续流被禁用（饿死 streak≥3）或连续失败
   ≥5 次升级后才走 —— 随机早死（如 58s/72s）仍靠它们兜底。
+- **视频帧静默检测是第一道早死防线（3.1.106 起，改这块前先读）**：虎牙随机早死
+  **不断 TCP，而是停发视频但涓流保活**（音频/小 chunk 还在走）。3s 零字节看门狗被
+  涓流每个 chunk 喂回 `silent_since` **永不触发**；饿死看门狗也因音频仍在转发
+  （kept_this_chunk>0）不触发 —— 只有播放器缓冲烧干先转圈、waiting nudge
+  （force_renew）才能救，用户必看到 ~1s 转圈（2027-01-02 真机 HUYA/11342427
+  15:08/15:18 两次，续流后新上游活 ~56s/~97s 早死；铁证：force_renew 只在 chunk
+  到达时检查，两次都在 waiting 后 29/42ms 被 honored = 涓流 chunk 一直在到）。
+  修复：`HUYA_VIDEO_STALL_TIMEOUT = 1.5s`（用户拍板），pump 按**已转发视频标记**
+  计时（`video_fwd_at`：本段转发过视频才武装、`CLIENT_COUNT>0` 才判），连续 1.5s
+  无新视频 tag 转发即置 `silent=true` 走 force-renew 同款**无缝换上游**（续流段
+  无 gen bump、无前端重载）。检查点在 chunk 循环顶部（force_renew 旁）+ 500ms
+  超时分支两处——涓流时 chunk 不断、超时分支可能一直不跑，只靠超时分支会漏。
+  音频-only 房间 `video_fwd_at=None` 不武装，不误换。**别把判定改回零字节或调大
+  阈值**——涓流会喂回零字节计时器。回归测试
+  `huya_trickle_death_rotates_seamlessly_before_buffer_runs_dry`（涓流用音频 tag，
+  无修复时 6.5s 拿不到中继内容失败）。3s 零字节看门狗仍兜干净断流（无涓流）的死法。
 - **拼接绝不能重播（3.1.99 起，改这块前先读）**：严格拼接预锁在「已发布上界
   marker」之前的 IDR 时，(K, marker] 这段已播音视频若被重发，时间戳倒退 5-8s，
   播放器当成新段落**重播**（2026-12-12 用户报「声音画面播两遍」，真机一次重发

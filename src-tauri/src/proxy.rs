@@ -814,7 +814,8 @@ fn ensure_pump(store: StreamUrlStore) {
                     // 普通断线重连必须继续走 framer 直通 + 关键帧对齐路径，否则
                     // 无法按 FLV 解析的上游（如测试用的填充数据）会被整段丢弃。
                     let mut continuation = !new_source && renewal;
-                    let silence_timeout = if store.platform.lock().unwrap().as_deref() == Some("huya") {
+                    let is_huya = store.platform.lock().unwrap().as_deref() == Some("huya");
+                    let silence_timeout = if is_huya {
                         HUYA_UPSTREAM_SILENCE_TIMEOUT
                     } else {
                         UPSTREAM_SILENCE_TIMEOUT
@@ -1023,6 +1024,8 @@ fn ensure_pump(store: StreamUrlStore) {
                         let mut silent = false; // true = 静默超时断开（不是正常 EOF）
                         let mut starved = false; // true = 速率看门狗判的饿死（不是 8s 零字节）
                         let mut silent_since = std::time::Instant::now();
+                        let mut video_fwd_marker = last_video_fwd;
+                        let mut video_fwd_at: Option<std::time::Instant> = None;
                         loop {
                             let chunk = match tokio::time::timeout(
                                 silence_timeout.min(Duration::from_millis(500)),
@@ -1039,6 +1042,19 @@ fn ensure_pump(store: StreamUrlStore) {
                                     if store.generation.load(Ordering::SeqCst) != gen_at_connect {
                                         crate::tl!("proxy", "[proxy] source changed while upstream silent -> switch upstream");
                                         break 'segments;
+                                    }
+                                    if is_huya
+                                        && CLIENT_COUNT.load(Ordering::Relaxed) > 0
+                                        && video_fwd_at.map_or(false, |t| t.elapsed() >= HUYA_VIDEO_STALL_TIMEOUT)
+                                    {
+                                        crate::tl!(
+                                            "proxy",
+                                            "pump #{} no new video tag forwarded for {:.1}s -> rotating upstream",
+                                            pump_id,
+                                            video_fwd_at.map_or(0.0, |t| t.elapsed().as_secs_f64())
+                                        );
+                                        silent = true;
+                                        break;
                                     }
                                     if silent_since.elapsed() >= silence_timeout {
                                         silent = true;
@@ -1102,6 +1118,19 @@ fn ensure_pump(store: StreamUrlStore) {
                                     "pump #{} force-renew honored at t={:.1}s (player was buffering) -> rotating upstream",
                                     pump_id,
                                     segment.elapsed().as_secs_f64()
+                                );
+                                silent = true;
+                                break;
+                            }
+                            if is_huya
+                                && CLIENT_COUNT.load(Ordering::Relaxed) > 0
+                                && video_fwd_at.map_or(false, |t| t.elapsed() >= HUYA_VIDEO_STALL_TIMEOUT)
+                            {
+                                crate::tl!(
+                                    "proxy",
+                                    "pump #{} no new video tag forwarded for {:.1}s while bytes keep arriving (trickle) -> rotating upstream",
+                                    pump_id,
+                                    video_fwd_at.map_or(0.0, |t| t.elapsed().as_secs_f64())
                                 );
                                 silent = true;
                                 break;
@@ -1569,6 +1598,11 @@ fn ensure_pump(store: StreamUrlStore) {
                                 );
                                 commit_new_source(&store);
                                 break 'segments;
+                            }
+
+                            if last_video_fwd != video_fwd_marker {
+                                video_fwd_marker = last_video_fwd;
+                                video_fwd_at = Some(std::time::Instant::now());
                             }
 
                             // 安全网：长时间一帧都发不出去 = 时间轴标记失效，硬重同步，
@@ -2048,6 +2082,8 @@ pub const UPSTREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(8);
 /// 「冻结转圈」；3s 判定 + ~1s 换线重载在缓冲烧干前完成，观感变成瞬时切换。
 /// 健康虎牙流的 chunk 间隔是毫秒级，3s 零字节已是异常。斗鱼维持 8s 不动。
 pub const HUYA_UPSTREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub const HUYA_VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// EOF 恢复时等新中继拿出第一个关键帧的上限。超过说明新连接也落在冻结的
 /// 边缘上，改走「bump generation + 客户端重连」的干净换台路径。
@@ -3734,6 +3770,197 @@ mod tests {
         let flv_heads = acc.windows(3).filter(|w| *w == b"FLV").count();
         assert_eq!(flv_heads, 1, "exactly one FLV header: seamless splice, no reinit");
         assert!(prev_v_ts < 16_000, "splice must land on the deduped head, not the relay's live-edge tail: ts={}", prev_v_ts);
+    }
+
+    /// 2027-01-02 真机：虎牙随机早死不是断 TCP，而是停发视频但持续涓流保活
+    /// （音频/小 chunk 还在走）。3s 零字节看门狗被涓流喂着永不触发，饿死看门狗
+    /// 也因音频仍在转发而不触发，只有播放器先转圈、waiting nudge 才能救
+    /// （15:08/15:18 两次实锤）。修复：连续 1.5s 没有新视频 tag 转发即走
+    /// force-renew 同款无缝换上游。无修复时本测试 6.5s 内拿不到中继内容而失败。
+    #[actix_web::test]
+    async fn huya_trickle_death_rotates_seamlessly_before_buffer_runs_dry() {
+        std::env::set_var("DTV_RELEASE_DELAY_MS", "0");
+        async fn cdn_dies_to_trickle(video_ms: u64) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = [0u8; 2048];
+                            let _ = sock.read(&mut buf).await;
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = sock.write_all(head).await;
+                            let mut wire: Vec<u8> = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+                            wire.extend_from_slice(&flv_tag(9, &[0x17u8, 0x00, 0, 0, 0, 0x01, 0x64, 0x00, 0x28, 0xAA]));
+                            let mut idr_body: Vec<u8> = vec![0x17, 0x01, 0, 0, 0, 0x41];
+                            idr_body.extend(std::iter::repeat(0x7Bu8).take(2048));
+                            wire.extend_from_slice(&flv_tag(9, &idr_body));
+                            let framed = format!("{:x}\r\n", wire.len());
+                            let _ = sock.write_all(framed.as_bytes()).await;
+                            let _ = sock.write_all(&wire).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            let mut ts = 0u32;
+                            let video_end = tokio::time::Instant::now() + Duration::from_millis(video_ms);
+                            while tokio::time::Instant::now() < video_end {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                ts += 50;
+                                let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0, 0x41];
+                                body.extend(std::iter::repeat(0x7Cu8).take(1024));
+                                let mut tag = flv_tag(9, &body);
+                                tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+                                let framed = format!("{:x}\r\n", tag.len());
+                                let _ = sock.write_all(framed.as_bytes()).await;
+                                let _ = sock.write_all(&tag).await;
+                                let _ = sock.write_all(b"\r\n").await;
+                            }
+                            let trickle_end = tokio::time::Instant::now() + Duration::from_secs(60);
+                            while tokio::time::Instant::now() < trickle_end {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                ts += 200;
+                                let mut tag = flv_tag(8, &[0xAF, 0x01, 0xDE, 0xAD]);
+                                tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+                                let framed = format!("{:x}\r\n", tag.len());
+                                let _ = sock.write_all(framed.as_bytes()).await;
+                                let _ = sock.write_all(&tag).await;
+                                let _ = sock.write_all(b"\r\n").await;
+                            }
+                            let _ = sock.shutdown().await;
+                        });
+                    }
+                }
+            });
+            port
+        }
+        async fn cdn_relay(tags: Vec<Vec<u8>>, ahead_ms: u32, hold: Duration) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let tags = tags.clone();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = [0u8; 2048];
+                            let _ = sock.read(&mut buf).await;
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = sock.write_all(head).await;
+                            let mut wire: Vec<u8> = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+                            for t in &tags { wire.extend_from_slice(t); }
+                            let framed = format!("{:x}\r\n", wire.len());
+                            let _ = sock.write_all(framed.as_bytes()).await;
+                            let _ = sock.write_all(&wire).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            let end = tokio::time::Instant::now() + hold;
+                            let mut ts = 10_000u32 + ahead_ms;
+                            while tokio::time::Instant::now() < end {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                ts += 50;
+                                let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0, 0x42];
+                                body.extend(std::iter::repeat(0x7Cu8).take(1024));
+                                let mut tag = flv_tag(9, &body);
+                                tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+                                let framed = format!("{:x}\r\n", tag.len());
+                                let _ = sock.write_all(framed.as_bytes()).await;
+                                let _ = sock.write_all(&tag).await;
+                                let _ = sock.write_all(b"\r\n").await;
+                            }
+                            let _ = sock.write_all(b"0\r\n\r\n").await;
+                            let _ = sock.shutdown().await;
+                        });
+                    }
+                }
+            });
+            port
+        }
+        let base_cfg: &[u8] = &[0x17u8, 0x00, 0, 0, 0, 0x01, 0x64, 0x00, 0x28, 0xAA];
+        let idr = |marker: u8, ts: u32| -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x17, 0x01, 0, 0, 0];
+            body.push(marker);
+            body.extend(std::iter::repeat(0x7Bu8).take(2048));
+            let mut tag = flv_tag(9, &body);
+            tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+            tag
+        };
+        let inter = |marker: u8, ts: u32| -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x27, 0x01, 0, 0, 0];
+            body.push(marker);
+            body.extend(std::iter::repeat(0x7Cu8).take(1024));
+            let mut tag = flv_tag(9, &body);
+            tag[4] = (ts >> 16) as u8; tag[5] = (ts >> 8) as u8; tag[6] = ts as u8; tag[7] = (ts >> 24) as u8;
+            tag
+        };
+        let mut relay_tags = vec![flv_tag(9, base_cfg), idr(0x42, 11_000)];
+        for i in 1..=20u32 { relay_tags.push(inter(0x42, 11_000 + i * 50)); }
+        let old_port = cdn_dies_to_trickle(1500).await;
+        let relay_port = cdn_relay(relay_tags, 2_000, Duration::from_secs(20)).await;
+
+        let store = StreamUrlStore::default();
+        *store.url.lock().unwrap() = format!("http://127.0.0.1:{}/live.flv", old_port);
+        *store.platform.lock().unwrap() = Some("huya".to_string());
+        *store.room_id.lock().unwrap() = Some("11342427".to_string());
+        *store.huya_follow_http.lock().unwrap() =
+            Some(crate::platforms::common::FollowHttpClient::new().unwrap());
+        let gen_before = store.generation.load(Ordering::SeqCst);
+        *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() =
+            Some(format!("http://127.0.0.1:{}/live.flv", relay_port));
+        let proxy_port = 39962u16;
+        spawn_test_server(store.clone(), proxy_port).await;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut body = client
+            .get(format!("http://127.0.0.1:{}/live.flv", proxy_port))
+            .send().await.unwrap()
+            .bytes_stream();
+        use futures_util::StreamExt;
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next()).await
+            .expect("first chunk within 5s").expect("stream open").expect("chunk ok");
+        let t0 = std::time::Instant::now();
+        let mut acc: Vec<u8> = first.to_vec();
+        let deadline = t0 + Duration::from_millis(6500);
+        let mut ended = false;
+        let mut switched_at = None;
+        let mut ts_rewind = false;
+        let mut prev_v_ts = 0u32;
+        let mut scan = 13usize;
+        while std::time::Instant::now() < deadline && switched_at.is_none() {
+            match tokio::time::timeout(Duration::from_millis(300), body.next()).await {
+                Ok(Some(Ok(chunk))) => acc.extend_from_slice(&chunk),
+                Ok(Some(Err(e))) => panic!("client stream error (hard resync / hole?): {}", e),
+                Ok(None) => { ended = true; break; }
+                Err(_) => {}
+            }
+            while scan + 11 <= acc.len() {
+                let ttype = acc[scan];
+                let size = ((acc[scan+1] as usize) << 16) | ((acc[scan+2] as usize) << 8) | acc[scan+3] as usize;
+                if scan + 11 + size + 4 > acc.len() { break; }
+                if ttype == 9 && size >= 10 {
+                    let b = &acc[scan+11..scan+11+size];
+                    let ts = ((acc[scan+7] as u32) << 24) | ((acc[scan+4] as u32) << 16)
+                        | ((acc[scan+5] as u32) << 8) | acc[scan+6] as u32;
+                    if b[1] == 0x01 {
+                        if ts < prev_v_ts { ts_rewind = true; }
+                        prev_v_ts = ts;
+                    }
+                    if b[0] == 0x27 && b[5] == 0x42 && switched_at.is_none() {
+                        switched_at = Some(t0.elapsed());
+                    }
+                }
+                scan += 11 + size + 4;
+            }
+        }
+        *crate::flv_relay::TEST_RELAY_URL.lock().unwrap() = None;
+        assert!(!ended, "client response ended mid-test (hard resync instead of seamless splice)");
+        let at = switched_at.expect("trickle death must rotate upstream within 6.5s (no fix: audio trickle defeats byte-silence + starvation watchdogs, never recovers)");
+        assert!(at >= Duration::from_millis(2500), "must not fire while video is still healthy: {:?}", at);
+        assert!(!ts_rewind, "video timestamps must stay monotonic across the splice");
+        assert_eq!(
+            store.generation.load(Ordering::SeqCst), gen_before,
+            "trickle recovery must be seamless (no gen bump / frontend reload)"
+        );
+        let flv_heads = acc.windows(3).filter(|w| *w == b"FLV").count();
+        assert_eq!(flv_heads, 1, "exactly one FLV header: seamless splice, no reinit");
     }
 
     /// A renderer joining mid-stream must be handed a decoder-ready primer:
